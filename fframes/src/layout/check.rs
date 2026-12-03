@@ -241,14 +241,23 @@ impl Checked<'_> {
     /// [`Checked::parts`] whose box is what they paint: text, images and filled shapes. A
     /// line (a leader, a lamp cord) paints a thin stroke across its box, so it neither
     /// covers nor is covered.
-    fn leaves(&self, root: usize) -> Vec<Bounds> {
+    fn leaves(&self, root: usize) -> impl Iterator<Item = (usize, Bounds)> + '_ {
         let elements = self.layout.elements();
         self.parts(root)
             .filter(|&(part, _)| match elements[part].kind {
                 ElementKind::Shape { .. } => elements[part].fill_opacity >= MIN_OPACITY,
                 _ => true,
             })
-            .map(|(_, visible)| visible)
+    }
+
+    /// The opaque fills that take part, in paint order: what they are over is hidden.
+    fn occluders(&self) -> Vec<(usize, Bounds)> {
+        self.layout
+            .elements()
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.is_painted() && e.fill_opacity >= OPAQUE)
+            .filter_map(|(index, _)| Some((index, self.visible(index)?)))
             .collect()
     }
 
@@ -297,12 +306,7 @@ fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
         })
         .collect();
     texts.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
-    let occluders: Vec<(usize, Bounds)> = elements
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.fill_opacity >= OPAQUE)
-        .filter_map(|(index, _)| Some((index, checked.visible(index)?)))
-        .collect();
+    let occluders = checked.occluders();
 
     for (at, (first, first_text, first_ink, first_glyphs)) in texts.iter().enumerate() {
         let (first, first_text) = (*first, *first_text);
@@ -357,8 +361,26 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let layout = checked.layout;
     let elements = layout.elements();
     let labels: Vec<(usize, &Relation, Bounds)> = checked.labels().collect();
+    if labels.is_empty() {
+        return;
+    }
+    // The opaque fills painted over each part, whole: the part is already hidden unless the
+    // fill is the label's own. A box approximation: a round fill hides like its box.
+    let occluders = checked.occluders();
+    let mut hidden_by: Vec<Vec<usize>> = vec![Vec::new(); elements.len()];
+    for (part, part_box) in (0..elements.len()).filter_map(|i| Some((i, checked.visible(i)?))) {
+        if elements[part].is_painted() {
+            let after = occluders.partition_point(|&(index, _)| index <= part);
+            hidden_by[part] = occluders[after..]
+                .iter()
+                .filter(|(_, bounds)| bounds.contains(&part_box))
+                .map(|&(index, _)| index)
+                .collect();
+        }
+    }
+
     for &(label, relation, body) in &labels {
-        let own = checked.leaves(label);
+        let own: Vec<Bounds> = checked.leaves(label).map(|(_, b)| b).collect();
         let target = checked.target(relation);
         let related = |index: usize| {
             layout.is_within(index, label)
@@ -387,7 +409,15 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
                 continue;
             }
 
-            let leaves = checked.leaves(index);
+            let leaves: Vec<Bounds> = checked
+                .leaves(index)
+                .filter(|&(part, _)| {
+                    !hidden_by[part]
+                        .iter()
+                        .any(|&occluder| !layout.is_within(occluder, label))
+                })
+                .map(|(_, b)| b)
+                .collect();
             let area = |leaves: &[Bounds]| leaves.iter().map(Bounds::area).sum::<f32>();
             let covered = match element.kind {
                 ElementKind::Label { .. } if area(&own) < area(&leaves) => {
@@ -846,6 +876,35 @@ mod tests {
             </svg>
         ));
         assert_eq!(found, vec![], "{found:?}");
+    }
+
+    #[test]
+    fn what_nearer_scenery_already_hides_is_not_covered() {
+        // Railway: the gatehouse stands behind the hut; a pill over the hut is over the part
+        // of the gatehouse no one sees. The tower's top shows above the hut and is covered.
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="gatehouse" x="500" y="300" width="120" height="100" fill="#865" />
+                <g id="tower">
+                    <rect x="800" y="200" width="60" height="60" fill="#865" />
+                    <rect x="800" y="300" width="60" height="100" fill="#865" />
+                </g>
+                <rect id="hut" x="400" y="280" width="800" height="400" fill="#543" />
+                {label("each build job", svgr!(
+                    <g>
+                        <rect x="490" y="200" width="380" height="210" fill="#111" />
+                    </g>
+                ))}
+            </svg>
+        ));
+        let covered: Vec<&str> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::LabelCovers { element, .. } => Some(element.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(covered, ["tower"], "{found:?}");
     }
 
     #[test]

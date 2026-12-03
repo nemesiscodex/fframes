@@ -92,8 +92,10 @@ pub enum Diagnostic {
         bounds: Bounds,
     },
     /// A label covers part of a named element it does not belong to (`inspect --layout`).
-    /// `covered` is the share of the element's painted area under the label, 0 to 1.
-    /// `bounds` is the overlap, `element_bounds` the visible box of the element.
+    /// `covered` is the share of the element's painted area under the label, 0 to 1: text,
+    /// images and filled shapes, without lines and without the parts an opaque fill painted
+    /// over them already hides (judged by boxes: a part is hidden when the fill's box holds
+    /// its box). `bounds` is the overlap, `element_bounds` the visible box of the element.
     LabelCovers {
         label: String,
         element: String,
