@@ -430,7 +430,15 @@ fn label_drift(checked: &Checked, found: &mut Vec<Diagnostic>) {
                 let distance = (wanted.x - body.x).hypot(wanted.y - body.y);
                 (distance, PIN_TOLERANCE, &pinned.target)
             }
-            Relation::About { target, within } => (body.distance_to(&target_box), *within, target),
+            // From the nearest visible part, a leader line included: a pill placed away on
+            // purpose and joined to its target by a leader is on target.
+            Relation::About { target, within } => {
+                let distance = checked
+                    .parts(label)
+                    .map(|(_, part)| part.distance_to(&target_box))
+                    .fold(f32::INFINITY, f32::min);
+                (distance, *within, target)
+            }
             Relation::Free => continue,
         };
         if distance > limit {
@@ -777,6 +785,35 @@ mod tests {
             </svg>
         ));
         assert_eq!(found, vec![], "{found:?}");
+    }
+
+    #[test]
+    fn a_leader_joins_an_about_label_to_its_target() {
+        // pstack: pills placed high on purpose, a thin leader down to the cook they name.
+        let joined = |x: f32, y: f32, text: &'static str, leader_opacity: f32| {
+            svgr!(
+                <g>
+                    {pill(x, y, text)}
+                    <path d={format!("M{} {} L1000 700", x + 45., y + 30.)} stroke="#fff" stroke-width="2" fill="none" opacity={leader_opacity} />
+                </g>
+            )
+        };
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="cook" x="1000" y="700" width="100" height="200" fill="#ccc" />
+                {label("joined", joined(700., 300., "joined", 1.)).about("cook")}
+                {label("faded", joined(400., 100., "faded", 0.1)).about("cook")}
+                {label("alone", pill(1300., 300., "alone")).about("cook")}
+            </svg>
+        ));
+        let drifted: Vec<&str> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::LabelDrift { label, .. } => Some(label.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(drifted, ["faded", "alone"], "{found:?}");
     }
 
     #[test]

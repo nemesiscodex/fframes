@@ -462,6 +462,9 @@ fframes::svgr!(<svg ...>
 - `label(name, card).about(target)` leaves a hand-placed label where it is but tells
   `inspect --layout` what it labels; `keep_clear(name, picture)` marks a zone text must stay
   out of (a webcam corner).
+- Draw a label's leader line inside the label: an `about` label is as far from its target as
+  its nearest visible part, the leader included, and lines (stroke-only paths) never count as
+  covering anything.
 - Frames with pinned labels convert twice (measure, then place). The web editor draws
   labels where they were authored.
 - `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
