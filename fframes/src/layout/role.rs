@@ -108,6 +108,11 @@ pub(crate) fn encode(name: &str, relation: &Relation) -> String {
                 pinned.offset.1
             );
         }
+        Relation::About { target, within } => {
+            id.push_str(" about=");
+            escape(target, &mut id);
+            let _ = write!(id, " within={within}");
+        }
         Relation::Free => {}
     }
     id
@@ -132,6 +137,11 @@ pub(crate) fn decode(id: &str) -> Option<(String, Relation)> {
             along: number("along")?,
             offset: (number("dx")?, number("dy")?),
         })
+    } else if let Some(target) = text("about") {
+        Relation::About {
+            target,
+            within: number("within")?,
+        }
     } else {
         Relation::Free
     };
@@ -161,6 +171,13 @@ mod tests {
                 along: 0.35,
                 offset: (-2., 6.25),
             }),
+        );
+        round_trip(
+            "command",
+            Relation::About {
+                target: "rail".into(),
+                within: 96.,
+            },
         );
     }
 

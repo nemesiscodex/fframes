@@ -28,10 +28,12 @@
 //! wrapper and converts again, so such frames take about two conversions. If the target is not
 //! in the frame or not visible, the label is not drawn. The web editor draws labels where they
 //! were authored.
+mod check;
 mod index;
 mod resolve;
 mod role;
 
+pub use check::*;
 pub use index::*;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 pub(crate) use resolve::number_pins;
@@ -43,8 +45,9 @@ use serde::Serialize;
 
 use crate::Svgr;
 
-/// Below this opacity a painted part is not seen: it does not show a pin target or widen the
-/// box of its group (a fading ghost, a shadow layer, an outline drawn at 0).
+/// Below this opacity a painted part is not seen: it does not show a pin target, widen its
+/// box or take part in `inspect --layout` (a fading ghost, a shadow layer, an outline drawn
+/// at 0).
 pub(crate) const MIN_OPACITY: f32 = 0.2;
 
 /// Which side of the target a pinned label goes to.
@@ -78,6 +81,9 @@ pub enum Relation {
     Free,
     /// Moved next to its target in every frame.
     Pinned(Pinned),
+    /// Stays where it was authored; `inspect --layout` reports it when it is more than
+    /// `within` units from its target or the target is not on screen.
+    About { target: String, within: f32 },
 }
 
 /// A label: content that names or explains another element. Becomes an [`Svgr`] with
@@ -97,7 +103,17 @@ pub struct Pin<'a> {
     pinned: Pinned,
 }
 
-/// A label named `name`: an element other labels can pin to.
+/// A label placed by hand that `inspect --layout` knows the target of, see [`Label::about`].
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct About<'a> {
+    label: Label<'a>,
+    target: String,
+    within: f32,
+}
+
+/// A label named `name`: an element other labels can pin to, and whose overlaps with other
+/// named elements `inspect --layout` reports.
 pub fn label<'a>(name: impl Into<String>, content: impl Into<Svgr<'a>>) -> Label<'a> {
     Label {
         name: name.into(),
@@ -123,6 +139,15 @@ impl<'a> Label<'a> {
         }
     }
 
+    /// Leaves the label where it is but tells `inspect --layout` what it labels.
+    pub fn about(self, target: impl Into<String>) -> About<'a> {
+        About {
+            label: self,
+            target: target.into(),
+            within: 96.,
+        }
+    }
+
     fn wrap(self, relation: &Relation) -> Svgr<'a> {
         role::wrap(&self.name, relation, self.content)
     }
@@ -142,6 +167,15 @@ impl Pin<'_> {
     }
 }
 
+impl About<'_> {
+    /// The distance from the target beyond which `inspect --layout` reports the label
+    /// (default 96).
+    pub fn within(mut self, distance: f32) -> Self {
+        self.within = distance;
+        self
+    }
+}
+
 impl<'a> From<Label<'a>> for Svgr<'a> {
     fn from(label: Label<'a>) -> Self {
         label.wrap(&Relation::Free)
@@ -151,6 +185,15 @@ impl<'a> From<Label<'a>> for Svgr<'a> {
 impl<'a> From<Pin<'a>> for Svgr<'a> {
     fn from(pin: Pin<'a>) -> Self {
         pin.label.wrap(&Relation::Pinned(pin.pinned))
+    }
+}
+
+impl<'a> From<About<'a>> for Svgr<'a> {
+    fn from(about: About<'a>) -> Self {
+        about.label.wrap(&Relation::About {
+            target: about.target,
+            within: about.within,
+        })
     }
 }
 

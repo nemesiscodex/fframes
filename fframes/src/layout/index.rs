@@ -35,11 +35,16 @@ pub struct Element {
     /// The product of the opacities of the element and its groups. For shapes and text it
     /// includes the fill or stroke opacity, whichever is higher.
     pub opacity: f32,
+    /// [`Element::opacity`] with the fill opacity alone: how much of what is under it a shape
+    /// hides. 0 for everything but filled shapes.
+    pub(crate) fill_opacity: f32,
     /// The nearest ancestor with a name: the card a text is on.
     pub owner: Option<usize>,
     pub(crate) parent: Option<usize>,
     /// Descendants are `index + 1..subtree_end`.
     pub(crate) subtree_end: usize,
+    /// Under a mask: what is painted cannot be told from the boxes.
+    pub(crate) masked: bool,
     /// A leaf that paints something somewhere, on the canvas or not.
     pub(crate) painted: bool,
     /// The box the clip paths of the groups above it leave.
@@ -49,6 +54,9 @@ pub struct Element {
     pub(crate) transform: usvgr::Transform,
     /// The `id` of a label's wrapper as written.
     pub(crate) role_id: Option<Box<str>>,
+    /// The ink of a text: a box per contour of its glyph outlines, after all transforms, a
+    /// little larger than a curve (it holds the control points). Empty for anything else.
+    pub(crate) ink: Vec<Bounds>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +109,7 @@ impl Layout {
             &Inherited {
                 opacity: 1.,
                 clip: None,
+                masked: false,
                 parent: None,
                 owner: None,
             },
@@ -166,6 +175,7 @@ impl Layout {
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
+    masked: bool,
     parent: Option<usize>,
     owner: Option<usize>,
 }
@@ -277,6 +287,12 @@ impl Walk<'_> {
             }
         };
         let opacity = inherited.opacity * own_opacity;
+        let fill = match node {
+            usvgr::Node::Path(path) => path.fill(),
+            usvgr::Node::FastShape(shape) => shape.path().fill(),
+            _ => None,
+        };
+        let fill_opacity = inherited.opacity * fill.map_or(0., |fill| fill.opacity().get());
         let finite = abs_transform.is_finite();
         let empty = Bounds::new(abs_transform.tx, abs_transform.ty, 0., 0.);
         self.elements.push(Element {
@@ -287,12 +303,22 @@ impl Walk<'_> {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
+            fill_opacity,
             subtree_end: index + 1,
+            masked: inherited.masked,
             painted: false,
             clip: inherited.clip,
             abs_transform,
             transform: usvgr::Transform::identity(),
             role_id,
+            ink: match node {
+                usvgr::Node::Text(text) => {
+                    let mut ink = Vec::new();
+                    glyph_boxes(text.flattened(), &mut ink);
+                    ink
+                }
+                _ => Vec::new(),
+            },
         });
         (self.visit)(index, node);
 
@@ -329,6 +355,7 @@ impl Walk<'_> {
                 opacity,
                 clip,
                 parent: Some(index),
+                masked: inherited.masked || group.mask().is_some(),
                 owner: if named { Some(index) } else { inherited.owner },
             },
         );
@@ -354,6 +381,50 @@ impl Walk<'_> {
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);
+        }
+    }
+}
+
+/// The boxes of the contours of the glyph outlines in a text's flattened group, see
+/// [`Element::ink`].
+fn glyph_boxes(group: &usvgr::Group, ink: &mut Vec<Bounds>) {
+    use usvgr::tiny_skia_path::PathSegment;
+
+    for node in group.children() {
+        match node {
+            usvgr::Node::Path(path) if path.visibility() == usvgr::Visibility::Visible => {
+                let transform = path.abs_transform();
+                let mut push = |points: &[usvgr::tiny_skia_path::Point]| {
+                    let rect = usvgr::tiny_skia_path::Rect::from_points(points)
+                        .and_then(|rect| rect.transform(transform))
+                        .and_then(Bounds::from_rect);
+                    ink.extend(rect);
+                };
+                let mut contour = Vec::new();
+                for segment in path.data().segments() {
+                    match segment {
+                        PathSegment::MoveTo(point) => {
+                            if contour.len() > 1 {
+                                push(&contour);
+                            }
+                            contour.clear();
+                            contour.push(point);
+                        }
+                        PathSegment::LineTo(point) => contour.push(point),
+                        PathSegment::QuadTo(control, point) => contour.extend([control, point]),
+                        PathSegment::CubicTo(first, second, point) => {
+                            contour.extend([first, second, point]);
+                        }
+                        PathSegment::Close => {}
+                    }
+                }
+                if contour.len() > 1 {
+                    push(&contour);
+                }
+            }
+            usvgr::Node::Image(image) => ink.extend(Bounds::from_rect(image.abs_bounding_box())),
+            usvgr::Node::Group(group) => glyph_boxes(group, ink),
+            _ => {}
         }
     }
 }
