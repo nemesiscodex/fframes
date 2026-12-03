@@ -238,7 +238,8 @@ pub struct InspectArgs {
     /// Check every single frame.
     #[arg(long)]
     pub all_frames: bool,
-    /// Report frames entirely off canvas and other informational findings too.
+    /// Report frames entirely off canvas, layout grazes shorter than 0.5 s and other
+    /// informational findings too.
     #[arg(long)]
     pub info: bool,
     /// Exit with code 2 when a finding of this severity is found.
@@ -251,6 +252,8 @@ pub struct InspectArgs {
     pub pops: bool,
     /// Also check the layout from the exact boxes (warnings): text over text, labels
     /// covering named elements, labels away from their targets, text in keep-clear zones.
+    /// A finding that comes and goes is one line per episode; an episode shorter than 0.5 s
+    /// (a graze during a transition) is info, shown with --info.
     #[arg(long)]
     pub layout: bool,
     /// A keep-clear zone for --layout, repeatable: `shorts` (the `YouTube` Shorts and X
@@ -1303,6 +1306,10 @@ struct Finding {
     worst: Option<f32>,
 }
 
+/// A layout episode shorter than this, from its first to its last checked frame, is a graze
+/// during a transition (a card growing, a camera push): `inspect --layout` reports it as info.
+const TRANSIENT: f32 = 0.5;
+
 /// The findings of `inspect`: the reports of the checked frames, in frame order, grouped by
 /// [`Diagnostic::group_key`]. With `--layout`, a layout finding that is gone in a checked
 /// frame and comes back is a new episode: a finding of its own, with its own time range,
@@ -1365,10 +1372,17 @@ impl Findings {
         }
     }
 
-    /// The findings, informational ones only with `info`.
+    /// The findings, informational ones only with `info`. An episode shorter than
+    /// [`TRANSIENT`] is informational.
     fn finish(self, info: bool) -> Vec<Finding> {
         self.list
             .into_iter()
+            .map(|mut f| {
+                if f.episode && f.last_seconds - f.first_seconds < TRANSIENT {
+                    f.severity = Severity::Info;
+                }
+                f
+            })
             .filter(|f| info || f.severity > Severity::Info)
             .collect()
     }
@@ -2142,6 +2156,32 @@ mod tests {
             .map(|f| (f.first_frame, f.last_frame, f.frames))
             .collect();
         assert_eq!(clipped, [(0, 11, 12)], "only layout findings split");
+    }
+
+    #[test]
+    fn a_graze_under_half_a_second_is_info() {
+        // pstack: a pill grazes a window for two checked frames during a camera push.
+        let grazes = |layout: bool, info: bool| {
+            let mut findings = Findings::new(layout);
+            for frame in 0..8 {
+                let found = match frame {
+                    1 | 2 | 4..=6 => vec![pill_over_window(0.35)],
+                    _ => vec![],
+                };
+                findings.add(checked_frame(frame, "Open", found));
+            }
+            findings
+                .finish(info)
+                .into_iter()
+                .map(|f| (f.first_frame, f.severity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(grazes(true, false), [(4, Severity::Warning)]);
+        assert_eq!(
+            grazes(true, true),
+            [(1, Severity::Info), (4, Severity::Warning)]
+        );
+        assert_eq!(grazes(false, false), [(1, Severity::Warning)]);
     }
 
     #[test]
