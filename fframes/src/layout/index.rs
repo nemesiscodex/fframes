@@ -15,27 +15,34 @@ pub struct Layout {
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "the checks and pins read these")
+)]
 pub struct Element {
     pub(crate) name: Option<Box<str>>,
     pub(crate) kind: ElementKind,
     pub(crate) bounds: Bounds,
     pub(crate) visible_bounds: Option<Bounds>,
     pub(crate) opacity: f32,
-    #[cfg_attr(
-        not(all(feature = "compile-time-svgtree", not(target_arch = "wasm32"))),
-        expect(dead_code)
-    )]
+    /// [`Element::opacity`] with the fill opacity alone: how much of what is under it a shape
+    /// hides. 0 for everything but filled shapes.
+    pub(crate) fill_opacity: f32,
+    /// The nearest ancestor with a name: the card a text is on.
+    pub(crate) owner: Option<usize>,
     pub(crate) parent: Option<usize>,
     /// Descendants are `index + 1..subtree_end`.
     pub(crate) subtree_end: usize,
+    /// Under a mask: what is painted cannot be told from the boxes.
+    pub(crate) masked: bool,
     /// A leaf that paints something somewhere, on the canvas or not.
     pub(crate) painted: bool,
     /// The box the clip paths of the groups above it leave.
-    #[cfg_attr(
-        not(all(feature = "compile-time-svgtree", not(target_arch = "wasm32"))),
-        expect(dead_code)
-    )]
     pub(crate) clip: Option<Bounds>,
+    /// The ink of a text: a box per contour of the glyph outlines it paints at 0.2 opacity or
+    /// more, after all transforms, a little larger than a curve (it holds the control
+    /// points). Empty for anything else, and without [`Layout::with_ink`].
+    pub(crate) ink: Vec<Bounds>,
 }
 
 impl Element {
@@ -71,7 +78,9 @@ impl Element {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ElementKind {
-    Text,
+    Text {
+        content: String,
+    },
     /// A path or a basic shape.
     Shape,
     Image,
@@ -89,16 +98,30 @@ pub enum LookupError {
     Ambiguous { count: usize },
 }
 
+#[cfg_attr(
+    target_arch = "wasm32",
+    expect(dead_code, reason = "the checks and pins read these")
+)]
 impl Layout {
     pub fn from_tree(tree: &usvgr::Tree) -> Self {
-        Self::build(tree, &mut |_, _| {})
+        Self::build(tree, false, &mut |_, _| {})
+    }
+
+    /// [`Layout::from_tree`] with the [ink](Element::ink) of every text, for the checks.
+    pub(crate) fn with_ink(tree: &usvgr::Tree) -> Self {
+        Self::build(tree, true, &mut |_, _| {})
     }
 
     /// [`Layout::from_tree`] that also calls `visit` with each element's index and node.
-    pub(crate) fn build(tree: &usvgr::Tree, visit: &mut dyn FnMut(usize, &usvgr::Node)) -> Self {
+    pub(crate) fn build(
+        tree: &usvgr::Tree,
+        ink: bool,
+        visit: &mut dyn FnMut(usize, &usvgr::Node),
+    ) -> Self {
         let mut walk = Walk {
             elements: Vec::new(),
             canvas: tree.view_box().rect.to_rect().into(),
+            ink,
             visit,
         };
         walk.children(
@@ -106,7 +129,9 @@ impl Layout {
             &Inherited {
                 opacity: 1.,
                 clip: None,
+                masked: false,
                 parent: None,
+                owner: None,
             },
         );
 
@@ -144,14 +169,7 @@ impl Layout {
             Some(all) => Err(LookupError::Ambiguous { count: all.len() }),
         }
     }
-}
 
-/// Pin placement reads these, and pins need `compile-time-svgtree`.
-#[cfg_attr(
-    not(all(feature = "compile-time-svgtree", not(target_arch = "wasm32"))),
-    expect(dead_code)
-)]
-impl Layout {
     /// `index` is `ancestor` or one of its descendants.
     pub(crate) fn is_within(&self, index: usize, ancestor: usize) -> bool {
         (ancestor..self.elements[ancestor].subtree_end).contains(&index)
@@ -182,12 +200,15 @@ impl Layout {
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
+    masked: bool,
     parent: Option<usize>,
+    owner: Option<usize>,
 }
 
 struct Walk<'v> {
     elements: Vec<Element>,
     canvas: Bounds,
+    ink: bool,
     visit: &'v mut dyn FnMut(usize, &usvgr::Node),
 }
 
@@ -269,8 +290,14 @@ impl Walk<'_> {
                     .map(|span| paint_opacity(span.fill(), span.stroke()))
                     .fold(0., f32::max);
                 let visible = shown().next().is_some();
+                let content = text
+                    .chunks()
+                    .iter()
+                    .map(usvgr::TextChunk::text)
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 (
-                    ElementKind::Text,
+                    ElementKind::Text { content },
                     opacity,
                     visible,
                     Some(text.abs_bounding_box().into()),
@@ -278,18 +305,35 @@ impl Walk<'_> {
             }
         };
         let opacity = inherited.opacity * own_opacity;
+        let fill = match node {
+            usvgr::Node::Path(path) => path.fill(),
+            usvgr::Node::FastShape(shape) => shape.path().fill(),
+            _ => None,
+        };
+        let fill_opacity = inherited.opacity * fill.map_or(0., |fill| fill.opacity().get());
         let finite = abs_transform.is_finite();
         let empty = Bounds::new(abs_transform.tx, abs_transform.ty, 0., 0.);
         self.elements.push(Element {
+            owner: inherited.owner,
             parent: inherited.parent,
             name,
             kind,
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
+            fill_opacity,
             subtree_end: index + 1,
+            masked: inherited.masked,
             painted: false,
             clip: inherited.clip,
+            ink: match node {
+                usvgr::Node::Text(text) if self.ink => {
+                    let mut ink = Vec::new();
+                    glyph_boxes(text.flattened(), inherited.opacity, &mut ink);
+                    ink
+                }
+                _ => Vec::new(),
+            },
         });
         (self.visit)(index, node);
 
@@ -319,12 +363,15 @@ impl Walk<'_> {
             }
             None => inherited.clip,
         };
+        let named = self.elements[index].name.is_some();
         self.children(
             group,
             &Inherited {
                 opacity,
                 clip,
                 parent: Some(index),
+                masked: inherited.masked || group.mask().is_some(),
+                owner: if named { Some(index) } else { inherited.owner },
             },
         );
 
@@ -348,6 +395,54 @@ impl Walk<'_> {
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);
+        }
+    }
+}
+
+/// The boxes of the contours of the glyph outlines in a text's flattened group drawn at
+/// `opacity`, see [`Element::ink`].
+fn glyph_boxes(group: &usvgr::Group, opacity: f32, ink: &mut Vec<Bounds>) {
+    use usvgr::tiny_skia_path::PathSegment;
+
+    let opacity = opacity * group.opacity().get();
+    for node in group.children() {
+        match node {
+            usvgr::Node::Path(path)
+                if path.visibility() == usvgr::Visibility::Visible
+                    && opacity * paint_opacity(path.fill(), path.stroke()) >= MIN_OPACITY =>
+            {
+                let transform = path.abs_transform();
+                let mut push = |points: &[usvgr::tiny_skia_path::Point]| {
+                    let rect = usvgr::tiny_skia_path::Rect::from_points(points)
+                        .and_then(|rect| rect.transform(transform))
+                        .map(Bounds::from);
+                    ink.extend(rect);
+                };
+                let mut contour = Vec::new();
+                for segment in path.data().segments() {
+                    match segment {
+                        PathSegment::MoveTo(point) => {
+                            if contour.len() > 1 {
+                                push(&contour);
+                            }
+                            contour.clear();
+                            contour.push(point);
+                        }
+                        PathSegment::LineTo(point) => contour.push(point),
+                        PathSegment::QuadTo(control, point) => contour.extend([control, point]),
+                        PathSegment::CubicTo(first, second, point) => {
+                            contour.extend([first, second, point]);
+                        }
+                        PathSegment::Close => {}
+                    }
+                }
+                if contour.len() > 1 {
+                    push(&contour);
+                }
+            }
+            usvgr::Node::Image(image) => ink.push(image.abs_bounding_box().into()),
+            usvgr::Node::Group(group) => glyph_boxes(group, opacity, ink),
+            _ => {}
         }
     }
 }
@@ -428,6 +523,10 @@ mod tests {
         assert_eq!(hat.bounds, Bounds::new(320., 220., 40., 60.));
         assert!((hat.opacity - 0.25).abs() < 1e-6);
         assert_eq!(layout.get("chef").unwrap().bounds, hat.bounds);
+        assert_eq!(
+            layout.elements()[layout.find("hat").unwrap()].owner,
+            layout.find("chef").ok()
+        );
         assert_eq!(layout.get("wings").unwrap().visible_bounds, None);
         let unpainted = layout.elements().last().unwrap();
         assert_eq!(unpainted.visible_bounds, None);

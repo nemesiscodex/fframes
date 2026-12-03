@@ -51,6 +51,9 @@ pub(crate) fn encode(name: &str, relation: &Relation) -> String {
     let name = escape(name);
     match relation {
         Relation::Free => format!("fframes:label {name}"),
+        Relation::About { target, within } => {
+            format!("fframes:about {name} {} {within}", escape(target))
+        }
         Relation::Pinned(Pinned {
             target,
             edge,
@@ -71,6 +74,10 @@ pub(crate) fn decode(id: &str) -> Option<(String, Relation)> {
     let number = |i: usize| fields.get(i)?.parse::<f32>().ok();
     let relation = match (fields[0], fields.len()) {
         ("label", 2) => Relation::Free,
+        ("about", 4) => Relation::About {
+            target: text(2)?,
+            within: number(3)?,
+        },
         ("pin", 8 | 9) => Relation::Pinned(Pinned {
             target: text(2)?,
             edge: EDGES
@@ -106,6 +113,13 @@ mod tests {
         round_trip("pstack", Relation::Free);
         round_trip("", Relation::Free);
         round_trip("the pill = 50% <of> \"it\" & 'more'", pinned.clone());
+        round_trip(
+            "command",
+            Relation::About {
+                target: "rail".into(),
+                within: 96.,
+            },
+        );
         let numbered = format!("{} 12", encode("pill", &pinned));
         assert_eq!(decode(&numbered), Some(("pill".to_owned(), pinned)));
     }

@@ -20,9 +20,11 @@ use super::{
     continuity::{PopDetector, PopKind},
     element_labels::{self, LabelledElement},
     fframes_logger::FFramesLoggerVariant,
+    preview::convert_threads,
     sheet,
 };
 use crate::diagnostics::Severity;
+use crate::layout::{Bounds, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -240,6 +242,29 @@ pub struct InspectArgs {
     /// appears, vanishes or jumps in front of another one instead of moving there.
     #[arg(long)]
     pub pops: bool,
+    /// Also report layout facts from the exact boxes (warnings): text over text, labels over
+    /// named elements, `about` labels away from their targets, text in zones. A fact that
+    /// stops and comes back is one line per episode, with the frame where it is largest.
+    #[arg(long)]
+    pub layout: bool,
+    /// A zone for --layout, repeatable: `x,y,width,height[:name]` in the units of the
+    /// `viewBox`, not pixels.
+    #[arg(long, value_parser = parse_zone, requires = "layout")]
+    pub zone: Vec<Zone>,
+}
+
+fn parse_zone(value: &str) -> Result<Zone, String> {
+    let (rect, name) = value.split_once(':').unwrap_or((value, value));
+    let region = parse_region(rect)?;
+    Ok(Zone {
+        name: name.to_owned(),
+        bounds: Bounds::new(
+            region.x as f32,
+            region.y as f32,
+            region.width as f32,
+            region.height as f32,
+        ),
+    })
 }
 
 /// A rectangle in the video's pixels.
@@ -1206,7 +1231,7 @@ struct Finding {
     severity: Severity,
     #[serde(skip)]
     key: String,
-    /// The message as seen in the first frame.
+    /// The message as seen in the first frame, or in the frame where a layout fact is largest.
     message: String,
     first_frame: usize,
     last_frame: usize,
@@ -1215,6 +1240,85 @@ struct Finding {
     /// Number of checked frames it was found in.
     frames: usize,
     scenes: Vec<String>,
+    /// [`crate::diagnostics::Diagnostic::amount`] in the frame of `message`.
+    #[serde(skip)]
+    largest: Option<f32>,
+    /// The frame of `message` when it is a layout fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_frame: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_seconds: Option<f32>,
+}
+
+/// The findings of `inspect`: the reports of the checked frames, in frame order, grouped by
+/// [`Diagnostic::group_key`]. With `--layout`, a finding that is gone in a checked frame and
+/// comes back is a new episode, a finding of its own with its own times and scenes.
+struct Findings {
+    list: Vec<Finding>,
+    episodes: bool,
+    info: bool,
+    /// The frame checked before the one being added.
+    previous: Option<usize>,
+}
+
+impl Findings {
+    fn new(episodes: bool, info: bool) -> Self {
+        Self {
+            list: Vec::new(),
+            episodes,
+            info,
+            previous: None,
+        }
+    }
+
+    fn add(&mut self, report: FrameReport) {
+        let frame = report.frame;
+        let previous = self.previous.replace(frame);
+        for diagnostic in report.diagnostics {
+            if diagnostic.severity == Severity::Info && !self.info {
+                continue;
+            }
+            let amount = diagnostic.diagnostic.amount();
+            let open = self.list.iter_mut().rev().find(|f| {
+                f.key == diagnostic.key
+                    && (!self.episodes || f.last_frame == frame || Some(f.last_frame) == previous)
+            });
+            match open {
+                Some(finding) => {
+                    if finding.last_frame != frame {
+                        finding.last_frame = frame;
+                        finding.last_seconds = report.seconds;
+                        finding.frames += 1;
+                    }
+                    for scene in &report.scenes {
+                        if !finding.scenes.contains(scene) {
+                            finding.scenes.push(scene.clone());
+                        }
+                    }
+                    if amount > finding.largest {
+                        finding.message = diagnostic.message;
+                        finding.largest = amount;
+                        finding.peak_frame = Some(frame);
+                        finding.peak_seconds = Some(report.seconds);
+                    }
+                }
+                None => self.list.push(Finding {
+                    severity: diagnostic.severity,
+                    key: diagnostic.key,
+                    message: diagnostic.message,
+                    first_frame: frame,
+                    last_frame: frame,
+                    first_seconds: report.seconds,
+                    last_seconds: report.seconds,
+                    frames: 1,
+                    scenes: report.scenes.clone(),
+                    largest: amount,
+                    peak_frame: amount.map(|_| frame),
+                    peak_seconds: amount.map(|_| report.seconds),
+                }),
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1346,6 +1450,9 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
                 last_seconds,
                 frames: frames.len(),
                 scenes,
+                largest: None,
+                peak_frame: None,
+                peak_seconds: None,
             }
         })
         .collect())
@@ -1382,41 +1489,15 @@ fn inspect<'a, 'm: 'a, V: Video>(
     frames.sort_unstable();
     frames.dedup();
 
-    let mut findings: Vec<Finding> = Vec::new();
+    let mut grouped = Findings::new(args.layout, args.info);
+    let zones = args.layout.then_some(args.zone.as_slice());
     previewer
-        .inspect_each(&frames, |report| {
-            let frame = report.frame;
-            for diagnostic in report.diagnostics {
-                if diagnostic.severity == Severity::Info && !args.info {
-                    continue;
-                }
-                match findings.iter_mut().find(|f| f.key == diagnostic.key) {
-                    Some(finding) => {
-                        finding.last_frame = frame;
-                        finding.last_seconds = report.seconds;
-                        finding.frames += 1;
-                        for scene in &report.scenes {
-                            if !finding.scenes.contains(scene) {
-                                finding.scenes.push(scene.clone());
-                            }
-                        }
-                    }
-                    None => findings.push(Finding {
-                        severity: diagnostic.severity,
-                        key: diagnostic.key,
-                        message: diagnostic.message,
-                        first_frame: frame,
-                        last_frame: frame,
-                        first_seconds: report.seconds,
-                        last_seconds: report.seconds,
-                        frames: 1,
-                        scenes: report.scenes.clone(),
-                    }),
-                }
-            }
+        .inspect_on(&frames, convert_threads(), zones, |report| {
+            grouped.add(report);
             Ok(())
         })
         .map_err(err)?;
+    let mut findings = grouped.list;
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -1452,9 +1533,13 @@ fn inspect<'a, 'm: 'a, V: Video>(
             let _ = write!(text, "{} findings", result.findings.len());
         }
         for f in &result.findings {
+            let peak = match (f.peak_frame, f.peak_seconds) {
+                (Some(frame), Some(seconds)) => format!(", largest at {seconds:.2}s frame {frame}"),
+                _ => String::new(),
+            };
             let _ = write!(
                 text,
-                "\n{:?} {:.2}s..{:.2}s (frames {}..{}, seen in {}){}: {}",
+                "\n{:?} {:.2}s..{:.2}s (frames {}..{}, seen in {}{peak}){}: {}",
                 f.severity,
                 f.first_seconds,
                 f.last_seconds,
@@ -1839,6 +1924,7 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::diagnostics::Diagnostic;
 
     #[test]
     fn file_names_are_safe() {
@@ -1929,6 +2015,167 @@ mod tests {
             cli.command,
             Some(Command::Inspect(InspectArgs { pops: true, .. }))
         ));
+    }
+
+    /// A frame checked every 0.25 s.
+    fn checked_frame(frame: usize, scene: &str, found: Vec<Diagnostic>) -> FrameReport {
+        FrameReport {
+            frame,
+            seconds: frame as f32 / 4.,
+            scenes: vec![scene.to_owned()],
+            diagnostics: found.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    fn pill_over_window(covered: f32) -> Diagnostic {
+        Diagnostic::LabelCovers {
+            label: "Matt".into(),
+            element: "window".into(),
+            covered,
+            label_on_top: true,
+            bounds: Bounds::new(0., 0., 10., 10.),
+            element_bounds: Bounds::new(0., 0., 10., 10.),
+        }
+    }
+
+    fn clipped() -> Diagnostic {
+        Diagnostic::TextClipped {
+            text: "Matt".into(),
+            bbox: [0., 0., 10., 10.],
+            owner: None,
+        }
+    }
+
+    /// The pstack film: the Matt pill over the window in Open, away for a second, over it
+    /// again in Decisions; its text cut by the edge in both.
+    fn pill_comes_back(layout: bool) -> Vec<Finding> {
+        let mut findings = Findings::new(layout, false);
+        for frame in 0..12 {
+            let (scene, found) = match frame {
+                0..=3 => (
+                    "Open",
+                    vec![pill_over_window(0.3 + frame as f32 / 10.), clipped()],
+                ),
+                4..=7 => ("Matt", vec![clipped()]),
+                _ => ("Decisions", vec![pill_over_window(0.9), clipped()]),
+            };
+            findings.add(checked_frame(frame, scene, found));
+        }
+        findings.list
+    }
+
+    #[test]
+    fn layout_findings_split_into_episodes() {
+        let found = pill_comes_back(true);
+        let episodes: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames, f.scenes.clone()))
+            .collect();
+        assert_eq!(
+            episodes,
+            [
+                (0, 3, 4, vec!["Open".to_owned()]),
+                (8, 11, 4, vec!["Decisions".to_owned()])
+            ]
+        );
+        let largest: Vec<&str> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(largest[0].contains("covers 60%"), "{largest:?}");
+        assert!(largest[1].contains("covers 90%"), "{largest:?}");
+        let clipped: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("text_clipped"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames))
+            .collect();
+        assert_eq!(clipped, [(0, 11, 12)], "in every frame, one episode");
+    }
+
+    #[test]
+    fn layout_findings_keep_the_frame_where_they_are_largest() {
+        let found = pill_comes_back(true);
+        let peaks: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| serde_json::to_value(f).unwrap())
+            .map(|f| (f["peak_frame"].clone(), f["peak_seconds"].clone()))
+            .collect();
+        assert_eq!(
+            peaks,
+            [
+                (serde_json::json!(3), serde_json::json!(0.75)),
+                (serde_json::json!(8), serde_json::json!(2.0))
+            ]
+        );
+    }
+
+    #[test]
+    fn same_text_in_two_cards_is_two_facts_counted_once_a_frame() {
+        let title = |owner: &str| Diagnostic::TextInZone {
+            text: "Title".into(),
+            owner: Some(owner.into()),
+            zone: "webcam".into(),
+            bounds: Bounds::new(0., 0., 10., 10.),
+        };
+        let mut findings = Findings::new(true, false);
+        for frame in 0..3 {
+            let found = vec![title("left card"), title("right card"), title("right card")];
+            findings.add(checked_frame(frame, "Open", found));
+        }
+        let counted: Vec<_> = findings
+            .list
+            .iter()
+            .map(|f| (f.first_frame, f.last_frame, f.frames))
+            .collect();
+        assert_eq!(counted, [(0, 2, 3), (0, 2, 3)]);
+    }
+
+    #[test]
+    fn without_layout_a_finding_spans_every_frame_it_is_in() {
+        let found = pill_comes_back(false);
+        let covers: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames, f.scenes.len()))
+            .collect();
+        assert_eq!(covers, [(0, 11, 8, 2)]);
+    }
+
+    #[test]
+    fn parses_layout_zones() {
+        let zone = |name: &str, x, y, w, h| Zone {
+            name: name.into(),
+            bounds: Bounds::new(x, y, w, h),
+        };
+        let cli = Cli::<NoArgs>::try_parse_from([
+            "video",
+            "inspect",
+            "--layout",
+            "--zone",
+            "1536,0,384,253:webcam",
+            "--zone",
+            "10,10,100,100",
+            "1s",
+        ])
+        .unwrap();
+        let Some(Command::Inspect(args)) = cli.command else {
+            panic!("inspect expected");
+        };
+        assert_eq!(
+            args.zone,
+            [
+                zone("webcam", 1536., 0., 384., 253.),
+                zone("10,10,100,100", 10., 10., 100., 100.),
+            ]
+        );
+        assert!(
+            Cli::<NoArgs>::try_parse_from(["video", "inspect", "1s", "--zone", "0,0,1,1"]).is_err(),
+            "--zone needs --layout"
+        );
+        assert!(parse_zone("1,2,3").is_err());
     }
 
     #[test]

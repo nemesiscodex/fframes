@@ -446,7 +446,10 @@ use fframes::{Edge, label};
 // Any element with an `id` is a target. Author the label anywhere, at 0,0 is fine.
 fframes::svgr!(<svg ...>
     <g transform={camera}>
+        <g id="clock">{clock}</g>
         <g id="chef">{chef}</g>
+        // Placed by hand; `inspect --layout` reports what it covers and how far it is.
+        {label("note", note).about("chef")}
     </g>
     // At the root: the same size at every zoom, 24 units above the chef.
     {label("pstack", pill).pin_to("chef", Edge::Top, 24.).along(0.35).offset(0., rise)}
@@ -462,6 +465,11 @@ fframes::svgr!(<svg ...>
   paint's), the label is not drawn. A part fainter than a fifth of the target's opacity (an
   outline drawn at 0 between flashes) does not widen its box. A missing or duplicated target
   id hides the label too, and `inspect` reports it.
+- `label(name, card).about(target)` leaves a hand-placed label where it is but tells
+  `inspect --layout` what it labels (`.within(d)`, default 96 units).
+- Draw a label's leader line inside the label: an `about` label is as far from its target as
+  its nearest visible part, the leader included, and lines (stroke-only paths) never cover
+  anything.
 - Frames with pinned labels convert twice (measure, then place). Pins require the
   `compile-time-svgtree` feature (the default `renderer` feature of the examples); without
   it, and in the web editor, a label is drawn where it was authored.
@@ -469,6 +477,11 @@ fframes::svgr!(<svg ...>
   inside that label moved with it, and they are not applied: a target such a clip hides
   still gets its label.
 - `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
+- `inspect --layout` reports facts, not verdicts: `label "note" covers 100% of "clock" by part
+  boxes`. Read each one and decide whether that part may be covered at that time; move or pin
+  the label when it may not. The facts compare boxes, not painted pixels: the boxes of the
+  parts (texts, images, filled shapes) of a label and an element, so a label in the hole of a
+  ring still covers the ring, and the boxes of glyph contours for text.
 
 ### 6. Scenes (optional)
 
@@ -836,6 +849,7 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `svg TIME` | the frame as SVG after conversion |
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
+| `inspect --layout [--zone x,y,w,h[:name]]` | also reports layout facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a label over a named element that is not its target (share of the area of the element's part boxes, from 2%), `about` labels further than `within` from their target or without it on screen, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
@@ -914,6 +928,7 @@ Look at the video without playing it (`R` = `cargo run --release -p my-video --`
 ```bash
 $R timeline                         # the structure is what you intended
 $R inspect                          # no errors or warnings in any frame
+$R inspect --layout                 # what each label covers, and when: is each one fine there?
 $R strip -n 12                      # overall flow; `strip Intro -n 8` for one scene
 $R frame Intro@end,Outro@50%        # full size details, check text stays inside its boxes
 $R audio analyze --waveform w.png   # levels, silence, cue positions

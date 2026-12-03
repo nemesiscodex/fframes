@@ -179,7 +179,7 @@ struct Pending<'l> {
 /// Where the pinned labels of a converted frame go. Problems go to the diagnostics collector.
 fn plan(tree: &usvgr::Tree) -> Plan {
     let mut wrappers = HashMap::new();
-    let layout = Layout::build(tree, &mut |index, node| {
+    let layout = Layout::build(tree, false, &mut |index, node| {
         if let usvgr::Node::Group(group) = node
             && group.id().starts_with(role::PIN)
         {

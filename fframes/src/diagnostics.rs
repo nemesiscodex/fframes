@@ -16,6 +16,8 @@ use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::sync::Mutex;
 
+use crate::layout::Bounds;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Severity {
@@ -47,10 +49,21 @@ pub enum Diagnostic {
     MissingGlyph { message: String },
     /// Any other warning of the SVG converter.
     RendererWarning { message: String },
-    /// Text is partially outside the canvas, it is cut off in the video.
-    TextClipped { text: String, bbox: [f32; 4] },
+    /// Text is partially outside the canvas, it is cut off in the video. `owner` is the
+    /// nearest named element around it, with `inspect --layout`.
+    TextClipped {
+        text: String,
+        bbox: [f32; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     /// Text is entirely outside the canvas (fine while it animates in or out).
-    TextOffCanvas { text: String, bbox: [f32; 4] },
+    TextOffCanvas {
+        text: String,
+        bbox: [f32; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     /// A node's transform contains NaN or infinity, the node is not drawn.
     InvalidTransform { id: String },
     /// The frame has no visible content besides the background color.
@@ -68,15 +81,106 @@ pub enum Diagnostic {
     /// A label is pinned to itself, to an element around or inside it, or through other
     /// labels back to itself. It is not drawn.
     PinCycle { label: String, target: String },
+    /// The glyphs of two texts overlap (`inspect --layout`): the boxes of their glyph contours,
+    /// not their line boxes or painted pixels, so tight leading or letters set one by one are
+    /// not an overlap. `bounds` is the overlap.
+    TextOverText {
+        a: String,
+        a_owner: Option<String>,
+        b: String,
+        b_owner: Option<String>,
+        bounds: Bounds,
+    },
+    /// A label overlaps a named element that is not its target and not part of it
+    /// (`inspect --layout`). `covered` is the share of the area of the element's part boxes
+    /// (texts, images and filled shapes, not lines) under the label's part boxes, 0 to 1:
+    /// boxes, not painted pixels, so a label in the hole of a ring covers the ring.
+    /// `label_on_top` when the label is drawn over the element. `bounds` is the overlap,
+    /// `element_bounds` the visible box of the element.
+    LabelCovers {
+        label: String,
+        element: String,
+        covered: f32,
+        label_on_top: bool,
+        bounds: Bounds,
+        element_bounds: Bounds,
+    },
+    /// A label made with `about` is further from its target than `limit` (`inspect --layout`):
+    /// its nearest visible part, in whole units.
+    LabelDrift {
+        label: String,
+        target: String,
+        distance: f32,
+        limit: f32,
+    },
+    /// A label made with `about` is drawn while no single element with the `id` of its target
+    /// is on screen (`inspect --layout`).
+    LabelWithoutTarget { label: String, target: String },
+    /// The glyph boxes of a text inside a zone of `inspect --zone`.
+    TextInZone {
+        text: String,
+        owner: Option<String>,
+        zone: String,
+        bounds: Bounds,
+    },
 }
 
 impl Diagnostic {
     /// Identity of a finding across frames: the same text moving around is one finding.
     pub fn group_key(&self) -> String {
+        // The same text on two cards is two findings.
+        let text = |text: &str, owner: &Option<String>| match owner {
+            Some(owner) => format!("{owner}/{text}"),
+            None => text.to_owned(),
+        };
         match self {
-            Diagnostic::TextClipped { text, .. } => format!("text_clipped:{text}"),
-            Diagnostic::TextOffCanvas { text, .. } => format!("text_off_canvas:{text}"),
+            Diagnostic::TextClipped {
+                text: content,
+                owner,
+                ..
+            } => format!("text_clipped:{}", text(content, owner)),
+            Diagnostic::TextOffCanvas {
+                text: content,
+                owner,
+                ..
+            } => format!("text_off_canvas:{}", text(content, owner)),
+            Diagnostic::TextOverText {
+                a,
+                a_owner,
+                b,
+                b_owner,
+                ..
+            } => {
+                let (a, b) = (text(a, a_owner), text(b, b_owner));
+                let (first, second) = if a <= b { (a, b) } else { (b, a) };
+                format!("text_over_text:{first}:{second}")
+            }
+            Diagnostic::LabelCovers { label, element, .. } => {
+                format!("label_covers:{label}:{element}")
+            }
+            Diagnostic::LabelDrift { label, target, .. } => {
+                format!("label_drift:{label}:{target}")
+            }
+            Diagnostic::TextInZone {
+                text: content,
+                owner,
+                zone,
+                ..
+            } => format!("text_in_zone:{zone}:{}", text(content, owner)),
             other => other.to_string(),
+        }
+    }
+
+    /// The size of a layout fact in its frame, larger is more: the covered share, the
+    /// distance, the area of the overlap. `None` for the rest.
+    pub fn amount(&self) -> Option<f32> {
+        match self {
+            Diagnostic::LabelCovers { covered, .. } => Some(*covered),
+            Diagnostic::LabelDrift { distance, .. } => Some(*distance),
+            Diagnostic::TextOverText { bounds, .. } | Diagnostic::TextInZone { bounds, .. } => {
+                Some(bounds.area())
+            }
+            _ => None,
         }
     }
 
@@ -91,6 +195,11 @@ impl Diagnostic {
             | Diagnostic::PinCycle { .. } => Severity::Error,
             Diagnostic::MissingFont { .. }
             | Diagnostic::PinTargetMissing { .. }
+            | Diagnostic::TextOverText { .. }
+            | Diagnostic::LabelCovers { .. }
+            | Diagnostic::LabelDrift { .. }
+            | Diagnostic::LabelWithoutTarget { .. }
+            | Diagnostic::TextInZone { .. }
             | Diagnostic::TextClipped { .. }
             | Diagnostic::EmptyFrame
             | Diagnostic::RendererWarning { .. } => Severity::Warning,
@@ -103,7 +212,15 @@ impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [x, y, w, h] = match self {
             Diagnostic::TextClipped { bbox, .. } | Diagnostic::TextOffCanvas { bbox, .. } => *bbox,
+            Diagnostic::TextOverText { bounds, .. }
+            | Diagnostic::LabelCovers { bounds, .. }
+            | Diagnostic::TextInZone { bounds, .. } => bounds.to_array(),
             _ => [0.; 4],
+        };
+        let at = format!("x={x:.0} y={y:.0} w={w:.0} h={h:.0}");
+        let text = |text: &str, owner: &Option<String>| match owner {
+            Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
+            None => format!("text \"{text}\""),
         };
 
         match self {
@@ -114,14 +231,20 @@ impl std::fmt::Display for Diagnostic {
             | Diagnostic::CaptionError { message }
             | Diagnostic::MissingGlyph { message }
             | Diagnostic::RendererWarning { message } => write!(f, "{message}"),
-            Diagnostic::TextClipped { text, .. } => write!(
+            Diagnostic::TextClipped {
+                text: content,
+                owner,
+                ..
+            } => write!(
                 f,
-                "text \"{text}\" is cut off by the canvas edge (x={x:.0} y={y:.0} w={w:.0} h={h:.0})"
+                "{} is cut off by the canvas edge ({at})",
+                text(content, owner)
             ),
-            Diagnostic::TextOffCanvas { text, .. } => write!(
-                f,
-                "text \"{text}\" is outside the canvas (x={x:.0} y={y:.0} w={w:.0} h={h:.0})"
-            ),
+            Diagnostic::TextOffCanvas {
+                text: content,
+                owner,
+                ..
+            } => write!(f, "{} is outside the canvas ({at})", text(content, owner)),
             Diagnostic::InvalidTransform { id } => {
                 write!(f, "node \"{id}\" has a NaN or infinite transform")
             }
@@ -145,6 +268,64 @@ impl std::fmt::Display for Diagnostic {
                 f,
                 "label \"{label}\" is pinned to \"{target}\", which contains it, is inside it \
                  or is placed by it; the label is not drawn"
+            ),
+            Diagnostic::TextOverText {
+                a,
+                a_owner,
+                b,
+                b_owner,
+                ..
+            } => write!(
+                f,
+                "{} and {} overlap by glyph boxes ({at})",
+                text(a, a_owner),
+                text(b, b_owner)
+            ),
+            Diagnostic::LabelCovers {
+                label,
+                element,
+                covered,
+                label_on_top,
+                ..
+            } => {
+                let covered = covered * 100.;
+                if *label_on_top {
+                    write!(
+                        f,
+                        "label \"{label}\" covers {covered:.0}% of \"{element}\" by part boxes \
+                         ({at})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "label \"{label}\" overlaps {covered:.0}% of \"{element}\" by part boxes; \
+                         \"{element}\" is drawn over it ({at})"
+                    )
+                }
+            }
+            Diagnostic::LabelDrift {
+                label,
+                target,
+                distance,
+                limit,
+            } => write!(
+                f,
+                "label \"{label}\" is {distance:.0} units from its target \"{target}\" (more than \
+                 {limit})"
+            ),
+            Diagnostic::LabelWithoutTarget { label, target } => write!(
+                f,
+                "label \"{label}\" is about \"{target}\", which is not on screen"
+            ),
+            Diagnostic::TextInZone {
+                text: content,
+                owner,
+                zone,
+                ..
+            } => write!(
+                f,
+                "{} is in the zone \"{zone}\" by glyph boxes ({at})",
+                text(content, owner)
             ),
         }
     }
@@ -313,11 +494,13 @@ fn inspect_group(group: &usvgr::Group, width: f32, height: f32, out: &mut Vec<Di
                     out.push(Diagnostic::TextOffCanvas {
                         text: content,
                         bbox: rect,
+                        owner: None,
                     });
                 } else if !inside {
                     out.push(Diagnostic::TextClipped {
                         text: content,
                         bbox: rect,
+                        owner: None,
                     });
                 }
             }
