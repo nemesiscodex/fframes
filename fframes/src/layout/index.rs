@@ -1,6 +1,7 @@
 use std::collections::HashMap;
+use std::ops::Range;
 
-use super::{Bounds, MIN_OPACITY};
+use super::{Bounds, MIN_OPACITY, Relation, role};
 
 /// Every element of a converted frame in paint order, with exact boxes. Built by one walk
 /// over the tree.
@@ -16,14 +17,15 @@ pub struct Layout {
 
 #[derive(Debug, Clone)]
 pub struct Element {
-    /// The `id`. `None` for an element without one.
+    /// The `id`, or the name of a label. `None` for an element without one.
     pub name: Option<Box<str>>,
     pub kind: ElementKind,
     /// The box after all transforms: the line box of the shaped text (the advance of its
     /// glyphs by the font's ascent and descent, not the ink), the stroke box of a shape.
-    /// For a group, the union of its painted parts, leaving out parts at less than a fifth of
-    /// the group's opacity (an outline drawn at 0 between flashes); of all of them when every
-    /// part is that faint. Clip paths and the canvas do not cut it.
+    /// For a group, the union of its painted parts without the labels in it (a label is not
+    /// part of what it is drawn in), leaving out parts at less than a fifth of the group's
+    /// opacity (an outline drawn at 0 between flashes); of all of them when every part is
+    /// that faint. Clip paths and the canvas do not cut it.
     pub bounds: Bounds,
     /// The painted part of [`Element::bounds`] that is left on the canvas, cut by the box of
     /// every clip path above it. An approximation: a round clip path cuts like its box.
@@ -40,6 +42,13 @@ pub struct Element {
     pub(crate) subtree_end: usize,
     /// A leaf that paints something somewhere, on the canvas or not.
     pub(crate) painted: bool,
+    /// The box the clip paths of the groups above it leave.
+    pub(crate) clip: Option<Bounds>,
+    pub(crate) abs_transform: usvgr::Transform,
+    /// The element's own `transform` (groups only, identity for the rest).
+    pub(crate) transform: usvgr::Transform,
+    /// The `id` of a label's wrapper as written.
+    pub(crate) role_id: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -51,6 +60,10 @@ pub enum ElementKind {
     Shape,
     Image,
     Group,
+    /// A group made by [`super::label`]: its children are the label's body.
+    Label {
+        relation: Relation,
+    },
 }
 
 /// Why [`Layout::get`] found no single element.
@@ -127,6 +140,26 @@ impl Layout {
             Some(all) => Err(LookupError::Ambiguous { count: all.len() }),
         }
     }
+
+    pub(crate) fn descendants(&self, index: usize) -> Range<usize> {
+        index + 1..self.elements[index].subtree_end
+    }
+
+    /// `index` is `ancestor` or one of its descendants.
+    pub(crate) fn is_within(&self, index: usize, ancestor: usize) -> bool {
+        index == ancestor || self.descendants(ancestor).contains(&index)
+    }
+
+    /// The leaves of `index` that paint something somewhere (itself when it is one), without
+    /// the labels drawn inside it.
+    pub(crate) fn painted_parts(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        parts(&self.elements, index).filter(|&part| self.elements[part].painted)
+    }
+
+    /// The groups above `index`, nearest first.
+    pub(crate) fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.elements[index].parent, |&i| self.elements[i].parent)
+    }
 }
 
 /// What a node takes over from the groups above it.
@@ -147,9 +180,26 @@ fn has_geometry(bounds: &Bounds) -> bool {
     bounds.width > 0. || bounds.height > 0.
 }
 
-/// The text, shapes and images of `index` (itself when it is one).
+/// The text, shapes and images of `index` (itself when it is one), without the labels drawn
+/// inside it.
 fn parts(elements: &[Element], index: usize) -> impl Iterator<Item = usize> + '_ {
-    (index..elements[index].subtree_end).filter(|&at| elements[at].is_painted())
+    let end = elements[index].subtree_end;
+    let mut next = index;
+    std::iter::from_fn(move || {
+        while next < end {
+            let at = next;
+            let element = &elements[at];
+            if at != index && matches!(element.kind, ElementKind::Label { .. }) {
+                next = element.subtree_end;
+                continue;
+            }
+            next += 1;
+            if element.is_painted() {
+                return Some(at);
+            }
+        }
+        None
+    })
 }
 
 fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
@@ -178,10 +228,21 @@ impl Walk<'_> {
     fn node(&mut self, node: &usvgr::Node, inherited: &Inherited) {
         let index = self.elements.len();
         let id = node.id();
-        let name = (!id.is_empty()).then(|| Box::from(id));
+        let mut name = (!id.is_empty()).then(|| Box::from(id));
+        let mut role_id = None;
         let abs_transform = node.abs_transform();
         let (kind, own_opacity, visible, bounds) = match node {
-            usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
+            usvgr::Node::Group(group) => {
+                let kind = match role::decode(id) {
+                    Some((label, relation)) => {
+                        name = Some(label.into());
+                        role_id = Some(id.into());
+                        ElementKind::Label { relation }
+                    }
+                    None => ElementKind::Group,
+                };
+                (kind, group.opacity().get(), true, None)
+            }
             usvgr::Node::Path(path) => leaf_path(path),
             usvgr::Node::FastShape(shape) => leaf_path(shape.path()),
             usvgr::Node::Image(image) => (
@@ -228,6 +289,10 @@ impl Walk<'_> {
             opacity,
             subtree_end: index + 1,
             painted: false,
+            clip: inherited.clip,
+            abs_transform,
+            transform: usvgr::Transform::identity(),
+            role_id,
         });
         (self.visit)(index, node);
 
@@ -284,8 +349,9 @@ impl Walk<'_> {
                 union(&mut all().filter_map(|part| part.visible_bounds)),
             )
         };
+        let element = &mut self.elements[index];
+        element.transform = group.transform();
         if finite {
-            let element = &mut self.elements[index];
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);
         }
