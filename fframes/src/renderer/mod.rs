@@ -47,6 +47,8 @@ pub use preview::*;
 pub mod continuity;
 #[cfg(feature = "cpu_renderer")]
 pub mod element_labels;
+#[cfg(feature = "cli")]
+pub(crate) mod layout_overlay;
 #[cfg(feature = "cpu_renderer")]
 pub mod sheet;
 

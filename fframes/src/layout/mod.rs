@@ -15,6 +15,8 @@
 #[cfg(not(target_arch = "wasm32"))]
 mod check;
 mod index;
+#[cfg(feature = "cli")]
+mod marks;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 mod resolve;
 pub(crate) mod role;
@@ -22,6 +24,8 @@ pub(crate) mod role;
 #[cfg(not(target_arch = "wasm32"))]
 pub use check::*;
 pub use index::*;
+#[cfg(feature = "cli")]
+pub(crate) use marks::*;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 pub(crate) use resolve::{number_pins, place_pins};
 

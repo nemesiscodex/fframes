@@ -482,6 +482,12 @@ fframes::svgr!(<svg ...>
   the label when it may not. The facts compare boxes, not painted pixels: the boxes of the
   parts (texts, images, filled shapes) of a label and an element, so a label in the hole of a
   ring still covers the ring, and the boxes of glyph contours for text.
+- `frame 2.8s --layout` draws those facts over the PNG: label boxes green with no fact and red
+  when one names them or their text, targets blue and dashed with a line from their label, box
+  overlaps filled red, `--zone` rectangles amber, a legend at the bottom. Each tag sits outside
+  its box, on the side with the most room, clear of labels, text and other tags (in a frame
+  with no such place, where it covers least); a leader (a label drawn only with lines) has no
+  tag, and a green label's name is left out when it has no clear place.
 
 ### 6. Scenes (optional)
 
@@ -850,6 +856,7 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
 | `inspect --layout [--zone x,y,w,h[:name]]` | also reports layout facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a label over a named element that is not its target (share of the area of the element's part boxes, from 2%), `about` labels further than `within` from their target or without it on screen, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
+| `frame TIMES --layout [--zone ...]` | the frames with the facts of `inspect --layout` drawn over them: labels green (no fact) or red (named in one), targets blue, overlaps red, zones amber; lists the same facts |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
