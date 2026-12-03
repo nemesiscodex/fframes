@@ -37,6 +37,9 @@ pub struct Element {
     /// The product of the opacities of the element and its groups. For shapes and text it
     /// includes the fill or stroke opacity, whichever is higher.
     pub opacity: f32,
+    /// [`Element::opacity`] with the fill opacity alone: how much of what is under it a shape
+    /// hides. 0 for everything but filled shapes.
+    pub(crate) fill_opacity: f32,
     /// The nearest ancestor with a name: the card a text is on.
     pub owner: Option<usize>,
     pub(crate) parent: Option<usize>,
@@ -265,6 +268,12 @@ impl Walk<'_> {
             }
         };
         let opacity = inherited.opacity * own_opacity;
+        let fill = match node {
+            usvgr::Node::Path(path) => path.fill(),
+            usvgr::Node::FastShape(shape) => shape.path().fill(),
+            _ => None,
+        };
+        let fill_opacity = inherited.opacity * fill.map_or(0., |fill| fill.opacity().get());
         let finite = abs_transform.is_finite();
         let empty = Bounds::new(abs_transform.tx, abs_transform.ty, 0., 0.);
         self.elements.push(Element {
@@ -275,6 +284,7 @@ impl Walk<'_> {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
+            fill_opacity,
             subtree_end: index + 1,
             masked: inherited.masked,
             abs_transform,

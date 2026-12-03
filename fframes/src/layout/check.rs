@@ -14,7 +14,7 @@ use crate::diagnostics::Diagnostic;
 
 /// Below this opacity an element is not checked (a fading ghost, a shadow layer).
 const MIN_OPACITY: f32 = 0.2;
-/// A shape at least this opaque hides text painted under it.
+/// A shape with a fill at least this opaque hides text painted under it.
 const OPAQUE: f32 = 0.9;
 /// Texts overlap when the overlap is wider than this...
 const TEXT_OVERLAP_WIDTH: f32 = 2.;
@@ -224,9 +224,7 @@ fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let occluders: Vec<(usize, Bounds)> = elements
         .iter()
         .enumerate()
-        .filter(|(_, e)| {
-            matches!(e.kind, ElementKind::Shape { filled: true }) && e.opacity >= OPAQUE
-        })
+        .filter(|(_, e)| e.fill_opacity >= OPAQUE)
         .filter_map(|(index, _)| Some((index, checked.visible(index)?)))
         .collect();
 
@@ -252,9 +250,9 @@ fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
                 continue;
             }
             let (lower, upper) = (first.min(second), first.max(second));
-            let hidden = occluders.iter().any(|&(index, bounds)| {
-                lower < index && index < upper && bounds.contains(&overlap)
-            });
+            let hidden = occluders
+                .iter()
+                .any(|&(index, bounds)| lower < index && bounds.contains(&overlap));
             if hidden {
                 continue;
             }
@@ -547,6 +545,41 @@ mod tests {
             matches!(&found[0], Diagnostic::TextOverText { a, b, .. } if a == "Overlap" && b == "Other"),
             "{found:?}"
         );
+    }
+
+    fn overlapping_texts_around(shape: Svgr<'_>, after_both: bool) -> Vec<Diagnostic> {
+        let (between, after) = if after_both {
+            (Svgr::empty(), shape)
+        } else {
+            (shape, Svgr::empty())
+        };
+        checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <text x="900" y="100" font-size="40" fill="#000">"Under"</text>
+                {between}
+                <text x="910" y="104" font-size="40" fill="#000">"On top"</text>
+                {after}
+            </svg>
+        ))
+    }
+
+    #[test]
+    fn a_faint_fill_with_an_opaque_outline_does_not_hide_text() {
+        let found = overlapping_texts_around(
+            svgr!(<rect x="880" y="40" width="300" height="100" fill="#fff" fill-opacity="0.1" stroke="#000" stroke-width="4" />),
+            false,
+        );
+        assert!(
+            matches!(&found[..], [Diagnostic::TextOverText { a, b, .. }] if a == "Under" && b == "On top"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn an_opaque_fill_painted_over_both_texts_hides_their_overlap() {
+        let cover = || svgr!(<rect x="880" y="40" width="300" height="100" fill="#fff" />);
+        assert_eq!(overlapping_texts_around(cover(), true), vec![]);
+        assert_eq!(overlapping_texts_around(cover(), false), vec![]);
     }
 
     #[test]
