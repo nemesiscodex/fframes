@@ -52,6 +52,28 @@ fn pinned_labels_land_on_the_same_box_in_both_builds() {
 }
 
 #[test]
+fn a_label_is_placed_when_a_copy_of_it_is_not_displayed_in_both_builds() {
+    let pinned = || {
+        label(
+            "pstack",
+            svgr!(<rect x="0" y="0" width="80" height="20" fill="#f00" />),
+        )
+        .pin_to("chef", Edge::Top, 10.)
+    };
+    let layout = layout(svgr!(
+        <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+            <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+            <g display="none">{pinned()}</g>
+            {pinned()}
+        </svg>
+    ));
+    assert_eq!(
+        layout.get("pstack").unwrap().bounds,
+        Bounds::new(330., 210., 80., 20.)
+    );
+}
+
+#[test]
 fn a_label_without_its_target_is_not_drawn_in_both_builds() {
     let layout = layout(camera_push("ghost"));
     assert!(layout.get("pstack").is_err());

@@ -21,12 +21,29 @@ impl<'a> Svgr<'a> {
         cache: &mut usvgr::Cache,
         fontdb: &usvgr::fontdb::Database,
     ) -> Result<usvgr::Tree> {
+        if !self.number_pins() {
+            return self.convert(opt, cache, fontdb);
+        }
         let tree = self.convert(opt, cache, fontdb)?;
         let Some(plan) = crate::layout::place_pins(&tree) else {
             return Ok(tree);
         };
         self.place(&plan);
         self.convert(opt, cache, fontdb)
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    fn number_pins(&mut self) -> bool {
+        crate::layout::number_pins(&mut self.svg_tree.nodes)
+    }
+
+    #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
+    fn number_pins(&mut self) -> bool {
+        let Some(numbered) = crate::layout::number_pins_str(&self.value) else {
+            return false;
+        };
+        self.value = numbered;
+        true
     }
 
     #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]

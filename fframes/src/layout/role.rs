@@ -37,6 +37,12 @@ pub(crate) fn is_pinned_label(id: &str) -> bool {
     id.starts_with("fframes:label ") && id.contains(" pin=")
 }
 
+/// The id with the label's place among the pinned labels of its frame, which [`decode`]
+/// ignores.
+pub(crate) fn numbered(id: &str, number: usize) -> String {
+    format!("{id} k={number}")
+}
+
 fn edge_name(edge: Edge) -> &'static str {
     match edge {
         Edge::Top => "top",
@@ -177,6 +183,7 @@ mod tests {
 
     fn round_trip(role: Role) {
         let id = encode(&role);
+        assert_eq!(decode(&numbered(&id, 12)), Some(role.clone()), "{id}");
         assert_eq!(decode(&id), Some(role), "{id}");
     }
 

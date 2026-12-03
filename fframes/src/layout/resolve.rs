@@ -14,12 +14,11 @@ pub(crate) enum Action {
     Hide,
 }
 
-/// The `occurrence`-th of the `count` wrappers whose `id` is `id`, in paint order.
+/// The action for the wrapper whose `id` is `id`. Numbering gives each pinned wrapper of a
+/// frame its own `id` before the first conversion, see `number_pins`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Placement {
     pub(crate) id: Box<str>,
-    pub(crate) occurrence: usize,
-    pub(crate) count: usize,
     pub(crate) action: Action,
 }
 
@@ -32,24 +31,14 @@ pub(crate) struct Plan {
 /// Below this opacity a target counts as not shown, and labels pinned to it are not drawn.
 pub(crate) const MIN_TARGET_OPACITY: f32 = 0.2;
 
-/// The plan for a converted frame, `None` when it has no pinned label to place. Problems
-/// go to the diagnostics collector.
+/// The plan for a converted frame whose pinned labels are numbered, `None` when none is
+/// left to place. Problems go to the diagnostics collector.
 pub(crate) fn place_pins(tree: &usvgr::Tree) -> Option<Plan> {
-    if !role::roles_possible() || !has_pinned_labels(tree.root()) {
-        return None;
-    }
     let plan = plan(&Layout::from_tree(tree));
     for problem in &plan.problems {
         diagnostics::report(problem.clone());
     }
     (!plan.placements.is_empty()).then_some(plan)
-}
-
-fn has_pinned_labels(group: &usvgr::Group) -> bool {
-    group.children().iter().any(|node| match node {
-        usvgr::Node::Group(group) => role::is_pinned_label(group.id()) || has_pinned_labels(group),
-        _ => false,
-    })
 }
 
 /// The box of a label of `width` x `height` pinned next to `target`.
@@ -265,26 +254,16 @@ pub(crate) fn plan(layout: &Layout) -> Plan {
         actions.insert(left.label, Action::Hide);
     }
 
-    let mut seen: HashMap<&str, usize> = HashMap::new();
-    let mut placements = Vec::new();
-    for (index, element) in elements.iter().enumerate() {
-        let Some(id) = element.role_id.as_deref() else {
-            continue;
-        };
-        let occurrence = seen.entry(id).or_default();
-        if let Some(&action) = actions.get(&index) {
-            placements.push(Placement {
-                id: id.into(),
-                occurrence: *occurrence,
-                count: 0,
-                action,
-            });
-        }
-        *occurrence += 1;
-    }
-    for placement in &mut placements {
-        placement.count = seen[&*placement.id];
-    }
+    let placements = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(index, element)| {
+            Some(Placement {
+                id: element.role_id.clone()?,
+                action: *actions.get(&index)?,
+            })
+        })
+        .collect();
     Plan {
         placements,
         problems,
@@ -293,16 +272,18 @@ pub(crate) fn plan(layout: &Layout) -> Plan {
 
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 mod nested {
-    use std::collections::HashMap;
-
     use usvgr::svgtree::{
         AId, Attribute, EId, NestedNodeData, NestedNodeKind, SvgAttributeValue, svgrtypes,
     };
 
-    use super::{Action, Plan};
+    use super::{Action, Plan, role};
+
+    fn is_group(node: &NestedNodeData<'_>) -> bool {
+        node.kind == (NestedNodeKind::Element { tag_name: EId::G })
+    }
 
     fn wrapper_id<'n>(node: &'n NestedNodeData<'_>) -> Option<&'n str> {
-        if node.kind != (NestedNodeKind::Element { tag_name: EId::G }) {
+        if !is_group(node) {
             return None;
         }
         node.attrs.iter().find_map(|attr| match &attr.value {
@@ -311,73 +292,113 @@ mod nested {
         })
     }
 
-    fn count<'p>(
-        nodes: &[Option<NestedNodeData<'_>>],
-        plan: &'p Plan,
-        counts: &mut HashMap<&'p str, usize>,
-    ) {
-        for node in nodes.iter().flatten() {
-            if let Some(id) = wrapper_id(node)
-                && let Some(placement) = plan.placements.iter().find(|p| &*p.id == id)
-            {
-                *counts.entry(&placement.id).or_default() += 1;
+    /// Numbers the pinned labels of a compile-time tree in document order, so that a wrapper
+    /// keeps its own `id` when the converter drops a copy of it. `false` when there is none,
+    /// and the frame converts once.
+    pub(crate) fn number_pins(nodes: &mut [Option<NestedNodeData<'_>>]) -> bool {
+        fn walk(nodes: &mut [Option<NestedNodeData<'_>>], next: &mut usize) {
+            for node in nodes.iter_mut().flatten() {
+                // `svgr!` gives a static hash only to markup without `{}`, so no label.
+                if node.static_hash.is_some() {
+                    continue;
+                }
+                if is_group(node) {
+                    for attr in &mut node.attrs {
+                        let numbered = match &attr.value {
+                            SvgAttributeValue::StringStorage(id)
+                                if attr.name == AId::Id && role::is_pinned_label(id) =>
+                            {
+                                role::numbered(id, *next)
+                            }
+                            _ => continue,
+                        };
+                        attr.value = numbered.into();
+                        *next += 1;
+                    }
+                }
+                walk(&mut node.children, next);
             }
-            count(&node.children, plan, counts);
         }
-    }
 
-    fn apply<'p>(
-        nodes: &mut [Option<NestedNodeData<'_>>],
-        plan: &'p Plan,
-        counts: &HashMap<&'p str, usize>,
-        seen: &mut HashMap<&'p str, usize>,
-    ) {
-        for node in nodes.iter_mut().flatten() {
-            let found = wrapper_id(node).and_then(|id| {
-                let placement = plan.placements.iter().find(|p| &*p.id == id)?;
-                let occurrence = seen.entry(&placement.id).or_default();
-                let current = *occurrence;
-                *occurrence += 1;
-                plan.placements.iter().find(|p| {
-                    &*p.id == id && p.occurrence == current && counts.get(&*p.id) == Some(&p.count)
-                })
-            });
-            if let Some(placement) = found {
-                let mut attrs = std::mem::take(&mut node.attrs).into_vec();
-                attrs.retain(|attr| attr.name != AId::Transform && attr.name != AId::Display);
-                attrs.push(match placement.action {
-                    Action::Move { x, y } => Attribute {
-                        name: AId::Transform,
-                        value: SvgAttributeValue::Transform(svgrtypes::Transform {
-                            a: 1.,
-                            b: 0.,
-                            c: 0.,
-                            d: 1.,
-                            e: f64::from(x),
-                            f: f64::from(y),
-                        }),
-                    },
-                    Action::Hide => Attribute {
-                        name: AId::Display,
-                        value: SvgAttributeValue::from("none"),
-                    },
-                });
-                node.attrs = attrs.into_boxed_slice();
-            }
-            apply(&mut node.children, plan, counts, seen);
+        if !role::roles_possible() {
+            return false;
         }
+        let mut next = 0;
+        walk(nodes, &mut next);
+        next > 0
     }
 
     impl Plan {
-        /// Writes the plan into the wrappers of a compile-time tree. A wrapper id that occurs
-        /// a different number of times than in the converted frame (a wrapper the converter
-        /// dropped) is left as it is.
+        /// Writes the plan into the wrappers of a compile-time tree.
         pub(crate) fn apply_nested(&self, nodes: &mut [Option<NestedNodeData<'_>>]) {
-            let mut counts = HashMap::new();
-            count(nodes, self, &mut counts);
-            apply(nodes, self, &counts, &mut HashMap::new());
+            for node in nodes.iter_mut().flatten() {
+                if node.static_hash.is_some() {
+                    continue;
+                }
+                let found =
+                    wrapper_id(node).and_then(|id| self.placements.iter().find(|p| &*p.id == id));
+                if let Some(placement) = found {
+                    let mut attrs = std::mem::take(&mut node.attrs).into_vec();
+                    attrs.retain(|attr| attr.name != AId::Transform && attr.name != AId::Display);
+                    attrs.push(match placement.action {
+                        Action::Move { x, y } => Attribute {
+                            name: AId::Transform,
+                            value: SvgAttributeValue::Transform(svgrtypes::Transform {
+                                a: 1.,
+                                b: 0.,
+                                c: 0.,
+                                d: 1.,
+                                e: f64::from(x),
+                                f: f64::from(y),
+                            }),
+                        },
+                        Action::Hide => Attribute {
+                            name: AId::Display,
+                            value: SvgAttributeValue::from("none"),
+                        },
+                    });
+                    node.attrs = attrs.into_boxed_slice();
+                }
+                self.apply_nested(&mut node.children);
+            }
         }
     }
+}
+
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+pub(crate) use nested::number_pins;
+
+/// `number_pins` for an SVG string built by `svgr!`, where a wrapper is exactly
+/// `<g id="...">`. `None` when there is no pinned label.
+#[cfg_attr(
+    all(feature = "compile-time-svgtree", not(target_arch = "wasm32")),
+    allow(dead_code)
+)]
+pub(crate) fn number_pins_str(svg: &str) -> Option<String> {
+    const OPEN: &str = "<g id=\"";
+    if !role::roles_possible() {
+        return None;
+    }
+    let mut out = String::with_capacity(svg.len());
+    let mut rest = svg;
+    let mut next = 0;
+    while let Some(at) = rest.find(OPEN) {
+        let start = at + OPEN.len();
+        let Some(end) = rest[start..].find('"').map(|end| start + end) else {
+            break;
+        };
+        let id = &rest[start..end];
+        out.push_str(&rest[..start]);
+        if role::is_pinned_label(id) {
+            out.push_str(&role::numbered(id, next));
+            next += 1;
+        } else {
+            out.push_str(id);
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    (next > 0).then_some(out)
 }
 
 impl Plan {
@@ -391,11 +412,9 @@ impl Plan {
         let mut out = svg.to_owned();
         for placement in &self.placements {
             let token = format!("<g id=\"{}\"", placement.id);
-            let starts: Vec<usize> = out.match_indices(&token).map(|(at, _)| at).collect();
-            if starts.len() != placement.count {
+            let Some(start) = out.find(&token).map(|at| at + token.len()) else {
                 continue;
-            }
-            let start = starts[placement.occurrence] + token.len();
+            };
             let Some(end) = out[start..].find('>').map(|end| start + end) else {
                 continue;
             };

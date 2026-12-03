@@ -35,6 +35,10 @@ mod role;
 
 pub use check::*;
 pub use index::*;
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+pub(crate) use resolve::number_pins;
+#[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
+pub(crate) use resolve::number_pins_str;
 pub(crate) use resolve::{Plan, place_pins};
 
 use serde::Serialize;
