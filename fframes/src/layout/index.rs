@@ -47,6 +47,10 @@ pub struct Element {
     pub(crate) subtree_end: usize,
     /// Under a mask: what is painted cannot be told from the boxes.
     pub(crate) masked: bool,
+    /// A leaf that paints something somewhere, on the canvas or not.
+    pub(crate) painted: bool,
+    /// The box the clip paths of the groups above it leave.
+    pub(crate) clip: Option<Bounds>,
     pub(crate) abs_transform: usvgr::Transform,
     /// The element's own `transform` (groups only, identity for the rest).
     pub(crate) transform: usvgr::Transform,
@@ -287,6 +291,8 @@ impl Walk<'_> {
             fill_opacity,
             subtree_end: index + 1,
             masked: inherited.masked,
+            painted: false,
+            clip: inherited.clip,
             abs_transform,
             transform: usvgr::Transform::identity(),
             role_id,
@@ -295,7 +301,8 @@ impl Walk<'_> {
 
         let usvgr::Node::Group(group) = node else {
             let element = &mut self.elements[index];
-            if finite && visible && opacity > 0. && has_geometry(&element.bounds) {
+            element.painted = finite && visible && opacity > 0. && has_geometry(&element.bounds);
+            if element.painted {
                 let mut visible = element.bounds.intersect(&self.canvas);
                 if let Some(clip) = inherited.clip {
                     visible = visible.and_then(|v| v.intersect(&clip));

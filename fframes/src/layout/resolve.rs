@@ -73,6 +73,52 @@ pub(crate) fn is_shown(layout: &Layout, index: usize) -> bool {
     element.opacity >= MIN_TARGET_OPACITY && element.visible_bounds.is_some()
 }
 
+/// The screen offset of each placed label: it moves everything inside it.
+type Moved = HashMap<usize, (f32, f32)>;
+
+fn shift(layout: &Layout, moved: &Moved, index: usize) -> (f32, f32) {
+    moved
+        .iter()
+        .filter(|&(&label, _)| layout.is_within(index, label))
+        .fold((0., 0.), |(x, y), (_, (dx, dy))| (x + dx, y + dy))
+}
+
+/// [`is_shown`] once the labels in `moved` have moved. Clip paths inside a moved label are
+/// left out: they move with it.
+fn is_shown_after(layout: &Layout, moved: &Moved, index: usize) -> bool {
+    let Some(outermost) = moved
+        .keys()
+        .copied()
+        .filter(|&label| layout.is_within(index, label))
+        .min()
+    else {
+        return is_shown(layout, index);
+    };
+    let elements = layout.elements();
+    let canvas = layout.canvas();
+    let area = match elements[outermost].clip {
+        Some(clip) => clip.intersect(&canvas),
+        None => Some(canvas),
+    };
+    let Some(area) = area.filter(|_| elements[index].opacity >= MIN_TARGET_OPACITY) else {
+        return false;
+    };
+    let (dx, dy) = shift(layout, moved, index);
+    let mut leaf = index;
+    while leaf < elements[index].subtree_end {
+        let element = &elements[leaf];
+        if leaf != index && matches!(element.kind, ElementKind::Label { .. }) {
+            leaf = element.subtree_end;
+            continue;
+        }
+        if element.painted && element.bounds.translate(dx, dy).intersect(&area).is_some() {
+            return true;
+        }
+        leaf += 1;
+    }
+    false
+}
+
 fn round(value: f32) -> f32 {
     (value * 1000.).round() / 1000.
 }
@@ -126,10 +172,6 @@ pub(crate) fn plan(layout: &Layout) -> Plan {
                     target: pinned.target.clone(),
                 })
             }
-            Ok(target) if !is_shown(layout, target) => {
-                actions.insert(label, Action::Hide);
-                None
-            }
             Ok(target) => {
                 let mut after: Vec<usize> = std::iter::once(target)
                     .chain(layout.ancestors(target))
@@ -152,14 +194,7 @@ pub(crate) fn plan(layout: &Layout) -> Plan {
         }
     }
 
-    // Screen offset of each placed label: it moves everything inside it.
-    let mut moved: HashMap<usize, (f32, f32)> = HashMap::new();
-    let shift = |moved: &HashMap<usize, (f32, f32)>, index: usize| {
-        moved
-            .iter()
-            .filter(|&(&label, _)| layout.is_within(index, label))
-            .fold((0., 0.), |(x, y), (_, (dx, dy))| (x + dx, y + dy))
-    };
+    let mut moved: Moved = HashMap::new();
     loop {
         let ready = pending
             .iter()
@@ -175,16 +210,16 @@ pub(crate) fn plan(layout: &Layout) -> Plan {
         let target_hidden = std::iter::once(target)
             .chain(layout.ancestors(target))
             .any(|index| actions.get(&index) == Some(&Action::Hide));
-        if target_hidden {
+        if target_hidden || !is_shown_after(layout, &moved, target) {
             actions.insert(label, Action::Hide);
             continue;
         }
 
         let element = &elements[label];
         let body = element.bounds;
-        let (target_dx, target_dy) = shift(&moved, target);
+        let (target_dx, target_dy) = shift(layout, &moved, target);
         let target_box = elements[target].bounds.translate(target_dx, target_dy);
-        let (body_dx, body_dy) = shift(&moved, label);
+        let (body_dx, body_dy) = shift(layout, &moved, label);
         let wanted = place(body.width, body.height, target_box, pinned);
         let d = (wanted.x - (body.x + body_dx), wanted.y - (body.y + body_dy));
 
@@ -481,6 +516,33 @@ mod tests {
         assert_box(&layout, "a", Bounds::new(330., 210., 80., 20.));
         assert_box(&layout, "b", Bounds::new(330., 180., 80., 20.));
         assert_box(&layout, "c", Bounds::new(330., 150., 80., 20.));
+    }
+
+    #[test]
+    fn a_chained_label_shows_where_its_target_label_lands() {
+        let off_canvas = || svgr!(<rect x="-500" y="-500" width="80" height="20" fill="#f00" />);
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+                {label("a", pill()).pin_to("b", Edge::Top, 10.)}
+                {label("b", off_canvas()).pin_to("chef", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert_box(&layout, "b", Bounds::new(330., 210., 80., 20.));
+        assert_box(&layout, "a", Bounds::new(330., 180., 80., 20.));
+
+        // Pushed off the canvas by its pin, b takes a with it.
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+                {label("a", pill()).pin_to("b", Edge::Top, 10.)}
+                {label("b", pill()).pin_to("chef", Edge::Left, 1000.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert_eq!(layout.get("b").unwrap().visible_bounds, None);
+        assert_eq!(layout.get("a").unwrap_err(), LookupError::Missing);
     }
 
     #[test]
