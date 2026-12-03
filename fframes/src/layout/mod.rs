@@ -7,15 +7,134 @@
 //! Boxes are in the user units of the root `viewBox`, the units the `svgr!` markup is written
 //! in. The renderer scales the `viewBox` to the output size separately, so a 1920x1080 `viewBox`
 //! rendered at `--scale 0.5` still has a 1920 wide canvas here.
+//!
+//! A frame with a [pinned](Label::pin_to) label converts twice: once to measure the boxes,
+//! once with each label moved by a `translate` on its wrapper `<g>`. A label whose target is
+//! not in the frame or not visible is not drawn. Pins need the `compile-time-svgtree` feature;
+//! without it, and in the web editor, labels are drawn where they were authored.
 mod index;
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+mod resolve;
+pub(crate) mod role;
 
 pub use index::*;
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+pub(crate) use resolve::{number_pins, place_pins};
 
 use serde::Serialize;
 
-/// Below this opacity a painted part is not seen: it does not widen the box of its group (a
-/// fading ghost, a shadow layer, an outline drawn at 0).
+use crate::Svgr;
+
+/// Below this opacity a painted part is not seen: it does not show a pin target or widen the
+/// box of its group (a fading ghost, a shadow layer, an outline drawn at 0).
 pub(crate) const MIN_OPACITY: f32 = 0.2;
+
+/// Which side of the target a pinned label goes to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Edge {
+    Top,
+    Bottom,
+    Left,
+    Right,
+    /// The label's centre on the target's centre.
+    Center,
+}
+
+/// Where a pinned label goes, relative to its target's box.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Pinned {
+    pub target: String,
+    pub edge: Edge,
+    /// Distance between the target's edge and the label, in `viewBox` units.
+    pub gap: f32,
+    /// Position along the edge, 0 at its start (left or top) and 1 at its end.
+    pub along: f32,
+    /// Added after placing, in `viewBox` units.
+    pub offset: (f32, f32),
+}
+
+/// What a label is about.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum Relation {
+    /// A label that belongs to nothing.
+    Free,
+    /// Moved next to its target in every frame.
+    Pinned(Pinned),
+}
+
+/// A label: content that names or explains another element. Becomes an [`Svgr`] with
+/// `.into()` or `{label}` in `svgr!`.
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct Label<'a> {
+    name: String,
+    content: Svgr<'a>,
+}
+
+/// A label that follows its target, see [`Label::pin_to`].
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct Pin<'a> {
+    label: Label<'a>,
+    pinned: Pinned,
+}
+
+/// A label named `name`: an element other labels can pin to.
+pub fn label<'a>(name: impl Into<String>, content: impl Into<Svgr<'a>>) -> Label<'a> {
+    Label {
+        name: name.into(),
+        content: content.into(),
+    }
+}
+
+impl<'a> Label<'a> {
+    /// Moves the label so that its box is `gap` units outside `edge` of the box of the element
+    /// with the `id` `target`, centred on that edge. The content is measured as drawn, text
+    /// from its font, so it can be authored at `0, 0`. The pin replaces any `transform` of
+    /// the wrapper; animate the label's position with [`Pin::offset`].
+    pub fn pin_to(self, target: impl Into<String>, edge: Edge, gap: f32) -> Pin<'a> {
+        Pin {
+            label: self,
+            pinned: Pinned {
+                target: target.into(),
+                edge,
+                gap,
+                along: 0.5,
+                offset: (0., 0.),
+            },
+        }
+    }
+
+    fn wrap(self, relation: &Relation) -> Svgr<'a> {
+        crate::svgr!(<g id={role::encode(&self.name, relation)}>{self.content}</g>)
+    }
+}
+
+impl Pin<'_> {
+    /// Slides the label along the edge: 0 at its start (left or top), 1 at its end.
+    pub fn along(mut self, t: f32) -> Self {
+        self.pinned.along = t.clamp(0., 1.);
+        self
+    }
+
+    /// Moves the label after placing it, for an entrance rise or a nudge.
+    pub fn offset(mut self, dx: f32, dy: f32) -> Self {
+        self.pinned.offset = (dx, dy);
+        self
+    }
+}
+
+impl<'a> From<Label<'a>> for Svgr<'a> {
+    fn from(label: Label<'a>) -> Self {
+        label.wrap(&Relation::Free)
+    }
+}
+
+impl<'a> From<Pin<'a>> for Svgr<'a> {
+    fn from(pin: Pin<'a>) -> Self {
+        pin.label.wrap(&Relation::Pinned(pin.pinned))
+    }
+}
 
 /// A rectangle in the user units of the root `viewBox`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]

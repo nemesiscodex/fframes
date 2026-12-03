@@ -433,11 +433,12 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         self.convert_frame(frame, false)
     }
 
-    /// The final box of every element of a frame.
+    /// The final box of every element of a frame, labels placed.
     ///
     /// ```ignore
     /// let layout = previewer.layout(frame)?;
-    /// let chef = layout.get("chef").unwrap().bounds();
+    /// let (chef, pill) = (layout.get("chef").unwrap(), layout.get("pstack").unwrap());
+    /// assert!((chef.bounds().y - pill.bounds().bottom() - 24.).abs() < 0.01);
     /// ```
     pub fn layout(&mut self, frame: usize) -> FFramesRendererResult<Layout> {
         Ok(Layout::from_tree(&self.svg_tree(frame)?))

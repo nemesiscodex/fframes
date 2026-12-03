@@ -1,6 +1,7 @@
 //! Outlines and labels the elements of a frame that have an `id`, to tell which shape is which
 //! in a rendered PNG (`frame --ids`).
 use super::{FFramesRendererError, FFramesRendererResult, RgbaFrame, sheet};
+use crate::layout::role;
 use crate::usvgr;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -13,7 +14,7 @@ const MAX_LABELS: usize = 400;
 #[derive(Debug, Clone, Serialize)]
 pub struct LabelledElement {
     pub id: String,
-    /// `path`, `group`, `image` or `text`.
+    /// `path`, `group`, `image`, `text` or `label` (by its name).
     pub kind: &'static str,
     pub x: f32,
     pub y: f32,
@@ -66,8 +67,12 @@ fn collect(group: &usvgr::Group, out: &mut Vec<LabelledElement>) {
                     usvgr::Node::Image(_) => ("image", None),
                     usvgr::Node::Text(_) => ("text", None),
                 };
+                let (id, kind) = match role::decode(id) {
+                    Some((name, _)) => (name, "label"),
+                    None => (id.to_owned(), kind),
+                };
                 out.push(LabelledElement {
-                    id: id.to_owned(),
+                    id,
                     kind,
                     x: bbox.x(),
                     y: bbox.y(),
@@ -204,4 +209,32 @@ pub fn draw_labels(
         frame.height,
         pixmap.take(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_box_the_geometry_not_the_stroke() {
+        let tree = usvgr::Tree::from_str(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <g id="card"><rect id="box" x="10" y="10" width="100" height="100" fill="#fff" stroke="#000" stroke-width="10"/></g>
+            </svg>"##,
+            &usvgr::Options::default(),
+            &usvgr::fontdb::Database::new(),
+        )
+        .unwrap();
+        let boxes: Vec<_> = labelled_elements(&tree)
+            .iter()
+            .map(|e| (e.id.clone(), [e.x, e.y, e.width, e.height]))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                ("card".to_owned(), [10., 10., 100., 100.]),
+                ("box".to_owned(), [10., 10., 100., 100.]),
+            ]
+        );
+    }
 }

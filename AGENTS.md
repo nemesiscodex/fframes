@@ -435,6 +435,41 @@ Use the same `FontQuery` values in the `<text>` attributes (`font-family`, `font
 `font-weight`) so what is measured is what is drawn. `font-weight` is a number from 1 to
 1000, written or as `{expr}`, or `normal`/`bold`; a number outside that range is ignored.
 
+### 5b. Labels
+
+Pin a label to the element it names instead of typing its screen position. It follows the
+element through transforms and camera moves:
+
+```rust
+use fframes::{Edge, label};
+
+// Any element with an `id` is a target. Author the label anywhere, at 0,0 is fine.
+fframes::svgr!(<svg ...>
+    <g transform={camera}>
+        <g id="chef">{chef}</g>
+    </g>
+    // At the root: the same size at every zoom, 24 units above the chef.
+    {label("pstack", pill).pin_to("chef", Edge::Top, 24.).along(0.35).offset(0., rise)}
+</svg>)
+```
+
+- `pin_to(target, edge, gap)` puts the label's box (text measured from its font) `gap` units
+  outside `edge` (`Top`, `Bottom`, `Left`, `Right`, `Center`) of the target's box, centred;
+  `.along(0..1)` slides it along the edge, `.offset(dx, dy)` moves it after placing.
+- A label at the root keeps its size while the camera zooms; one inside the camera layer
+  scales with it, the gap stays in screen units either way.
+- If no part of the target is on screen at 0.2 opacity or more (its groups' opacity times its
+  paint's), the label is not drawn. A part fainter than a fifth of the target's opacity (an
+  outline drawn at 0 between flashes) does not widen its box. A missing or duplicated target
+  id hides the label too, and `inspect` reports it.
+- Frames with pinned labels convert twice (measure, then place). Pins require the
+  `compile-time-svgtree` feature (the default `renderer` feature of the examples); without
+  it, and in the web editor, a label is drawn where it was authored.
+- A label pinned to a target inside another pinned label is placed as if the clip paths
+  inside that label moved with it, and they are not applied: a target such a clip hides
+  still gets its label.
+- `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
+
 ### 6. Scenes (optional)
 
 Split a long video into `Scene` implementations and let the framework place them on the timeline.
