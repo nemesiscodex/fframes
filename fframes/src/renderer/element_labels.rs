@@ -170,8 +170,8 @@ pub fn draw_labels(
     fontdb: &usvgr::fontdb::Database,
     font_family: &str,
 ) -> FFramesRendererResult<RgbaFrame> {
-    let size = tree.size();
-    let view_box = Bounds::new(0., 0., size.width(), size.height());
+    let rect = tree.view_box().rect;
+    let view_box = Bounds::new(rect.x(), rect.y(), rect.width(), rect.height());
     draw_over(frame, view_box, fontdb, font_family, |pen| {
         label_elements(elements, pen)
     })
