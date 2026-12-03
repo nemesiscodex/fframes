@@ -433,11 +433,12 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         self.convert_frame(frame, false)
     }
 
-    /// The final box of every element of a frame.
+    /// The final box of every element of a frame, labels placed.
     ///
     /// ```ignore
     /// let layout = previewer.layout(frame)?;
-    /// let chef = layout.get("chef").unwrap().bounds;
+    /// let (chef, pill) = (layout.get("chef").unwrap(), layout.get("pstack").unwrap());
+    /// assert!((chef.bounds.y - pill.bounds.bottom() - 24.).abs() < 0.01);
     /// ```
     pub fn layout(&mut self, frame: usize) -> FFramesRendererResult<Layout> {
         Ok(Layout::from_tree(&self.svg_tree(frame)?))
@@ -821,7 +822,7 @@ const AHEAD_PER_THREAD: usize = 2;
 /// The renderer draws one frame at a time, and two to four threads keep it busy. More
 /// threads only decode the video sources again: each thread has its own decoders, and with
 /// [`Schedule::Ahead`] they decode the frames of the other threads too.
-fn convert_threads() -> usize {
+pub(super) fn convert_threads() -> usize {
     (super::get_thread_count() / 4).clamp(1, 4)
 }
 

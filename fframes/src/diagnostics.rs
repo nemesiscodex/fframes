@@ -57,6 +57,17 @@ pub enum Diagnostic {
     EmptyFrame,
     /// `render_frame` panicked.
     Panic { message: String },
+    /// A pinned label's target is not in the frame, the label is not drawn.
+    PinTargetMissing { label: String, target: String },
+    /// Several elements have the `id` a label is pinned to, the label is not drawn.
+    PinTargetAmbiguous {
+        label: String,
+        target: String,
+        count: usize,
+    },
+    /// A label is pinned to itself, to an element around or inside it, or through other
+    /// labels back to itself. It is not drawn.
+    PinCycle { label: String, target: String },
 }
 
 impl Diagnostic {
@@ -75,8 +86,11 @@ impl Diagnostic {
             | Diagnostic::CaptionError { .. }
             | Diagnostic::MissingMedia { .. }
             | Diagnostic::MissingGlyph { .. }
-            | Diagnostic::InvalidTransform { .. } => Severity::Error,
+            | Diagnostic::InvalidTransform { .. }
+            | Diagnostic::PinTargetAmbiguous { .. }
+            | Diagnostic::PinCycle { .. } => Severity::Error,
             Diagnostic::MissingFont { .. }
+            | Diagnostic::PinTargetMissing { .. }
             | Diagnostic::TextClipped { .. }
             | Diagnostic::EmptyFrame
             | Diagnostic::RendererWarning { .. } => Severity::Warning,
@@ -113,6 +127,25 @@ impl std::fmt::Display for Diagnostic {
             }
             Diagnostic::EmptyFrame => write!(f, "frame is empty"),
             Diagnostic::Panic { message } => write!(f, "render_frame panicked: {message}"),
+            Diagnostic::PinTargetMissing { label, target } => write!(
+                f,
+                "label \"{label}\" is pinned to \"{target}\", which is not in the frame; the \
+                 label is not drawn"
+            ),
+            Diagnostic::PinTargetAmbiguous {
+                label,
+                target,
+                count,
+            } => write!(
+                f,
+                "label \"{label}\" is pinned to \"{target}\", which is the id of {count} \
+                 elements; give the target a unique id"
+            ),
+            Diagnostic::PinCycle { label, target } => write!(
+                f,
+                "label \"{label}\" is pinned to \"{target}\", which contains it, is inside it \
+                 or is placed by it; the label is not drawn"
+            ),
         }
     }
 }
