@@ -215,11 +215,25 @@ impl Checked<'_> {
             })
     }
 
-    /// The painted leaves of `root` that take part, without the labels drawn inside it.
-    fn leaves(&self, root: usize) -> Vec<Bounds> {
+    /// The visible boxes of the painted parts of `root` that take part, without the labels
+    /// drawn inside it.
+    fn parts(&self, root: usize) -> impl Iterator<Item = (usize, Bounds)> + '_ {
         self.layout
             .painted_parts(root)
-            .filter_map(|part| self.visible(part))
+            .filter_map(|part| Some((part, self.visible(part)?)))
+    }
+
+    /// [`Checked::parts`] whose box is what they paint: text, images and filled shapes. A
+    /// line (a leader, a lamp cord) paints a thin stroke across its box, so it neither
+    /// covers nor is covered.
+    fn leaves(&self, root: usize) -> Vec<Bounds> {
+        let elements = self.layout.elements();
+        self.parts(root)
+            .filter(|&(part, _)| match elements[part].kind {
+                ElementKind::Shape { .. } => elements[part].fill_opacity >= MIN_OPACITY,
+                _ => true,
+            })
+            .map(|(_, visible)| visible)
             .collect()
     }
 
@@ -739,6 +753,30 @@ mod tests {
             ["pill"],
             "the overlay draws no box for the faded rail"
         );
+    }
+
+    #[test]
+    fn lines_cover_nothing_and_are_not_covered() {
+        // Railway: the pill stands clear of the gatehouse, its leader runs down past it to
+        // the attacker. pstack: a lamp's cord runs diagonally under a pill, its shade does not.
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="gatehouse" x="500" y="300" width="120" height="100" fill="#865" />
+                <rect id="attacker" x="700" y="600" width="40" height="80" fill="#a33" />
+                <g id="pendant">
+                    <path d="M1200 0 L1260 100" stroke="#000" stroke-width="3" fill="none" />
+                    <rect x="1240" y="100" width="40" height="30" fill="#ee5" />
+                </g>
+                {label("attacker pill", svgr!(
+                    <g>
+                        <rect x="300" y="150" width="200" height="40" fill="#111" />
+                        <path d="M400 190 L720 600" stroke="#fff" stroke-width="2" fill="none" />
+                    </g>
+                )).about("attacker")}
+                {label("pstack", svgr!(<rect x="1195" y="10" width="120" height="60" fill="#4f46e5" />))}
+            </svg>
+        ));
+        assert_eq!(found, vec![], "{found:?}");
     }
 
     #[test]
