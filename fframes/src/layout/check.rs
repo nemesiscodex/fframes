@@ -56,6 +56,12 @@ pub(super) fn checked_boxes(layout: &Layout) -> Vec<Option<Bounds>> {
         .collect()
 }
 
+/// A part that paints its whole box: text, an image or a filled shape, not a stroke-only line
+/// (a leader, a lamp cord).
+pub(super) fn is_solid(part: &Element) -> bool {
+    part.kind != ElementKind::Shape || part.fill_opacity >= MIN_OPACITY
+}
+
 /// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn name_text_owners(layout: &Layout, diagnostics: &mut [Diagnostic]) {
@@ -116,17 +122,13 @@ impl Checked<'_> {
             .collect()
     }
 
-    /// The visible boxes of the parts of `root` that paint their whole box: text, images and
-    /// filled shapes, not a stroke-only line (a leader, a lamp cord). Without the labels drawn
+    /// The visible boxes of the [solid](is_solid) parts of `root`, without the labels drawn
     /// inside it.
     fn solid_parts(&self, root: usize) -> Vec<Bounds> {
         let elements = self.layout.elements();
         self.layout
             .painted_parts(root)
-            .filter(|&part| {
-                elements[part].kind != ElementKind::Shape
-                    || elements[part].fill_opacity >= MIN_OPACITY
-            })
+            .filter(|&part| is_solid(&elements[part]))
             .filter_map(|part| self.visible[part])
             .collect()
     }
