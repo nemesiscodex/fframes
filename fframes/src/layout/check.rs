@@ -9,7 +9,7 @@
 //! - what is painted counts, not group boxes: a label over the empty part of a sparse group
 //!   is not on it.
 use super::resolve::{self, place};
-use super::{Bounds, ElementKind, Layout, Relation};
+use super::{Bounds, Element, ElementKind, Layout, Relation};
 use crate::diagnostics::Diagnostic;
 
 /// Below this opacity an element is not checked (a fading ghost, a shadow layer).
@@ -120,17 +120,18 @@ pub fn check(layout: &Layout, rules: &LayoutRules) -> Vec<Diagnostic> {
     let checked = Checked {
         layout,
         rules,
-        takes_part: layout
-            .elements()
-            .iter()
-            .map(|e| e.opacity >= MIN_OPACITY && e.visible_bounds.is_some() && !e.masked)
-            .collect(),
+        takes_part: layout.elements().iter().map(takes_part).collect(),
     };
     let mut found = Vec::new();
     for rule in RULES {
         rule(&checked, &mut found);
     }
     found
+}
+
+/// Whether the rules look at `element` at all, see the module documentation.
+pub(super) fn takes_part(element: &Element) -> bool {
+    element.opacity >= MIN_OPACITY && element.visible_bounds.is_some() && !element.masked
 }
 
 /// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
@@ -359,7 +360,10 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
             let Some(covered) = covered.filter(|&covered| covered >= COVERED) else {
                 continue;
             };
-            let Some(bounds) = checked.visible(index).and_then(|v| v.intersect(&body)) else {
+            let Some(element_bounds) = checked.visible(index) else {
+                continue;
+            };
+            let Some(bounds) = element_bounds.intersect(&body) else {
                 continue;
             };
             found.push(Diagnostic::LabelCovers {
@@ -368,6 +372,7 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
                 covered,
                 label_on_top: label > index,
                 bounds,
+                element_bounds,
             });
         }
     }

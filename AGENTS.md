@@ -463,6 +463,9 @@ fframes::svgr!(<svg ...>
 - Frames with pinned labels convert twice (measure, then place). The web editor draws
   labels where they were authored.
 - `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
+- `frame 2.8s --layout` draws what `inspect --layout` checked over the PNG: label boxes green
+  when they pass and red with a finding, targets blue and dashed with a line from their
+  label, overlaps filled red, keep-clear zones amber, a legend at the bottom.
 
 ### 6. Scenes (optional)
 
@@ -831,6 +834,7 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
 | `inspect --layout [--zone shorts \| x,y,w,h[:name]]` | also checks the exact boxes: text over text, a label covering a named element it does not belong to, labels away from their target, text in keep-clear zones (`--zone` in `viewBox` units, `keep_clear(..)`, the Shorts interface over any 1080x1920 video); findings name the ids |
+| `frame TIMES --layout [--zone ...]` | the frames with what `inspect --layout` checked drawn over them: labels green (passes) or red (finding), targets blue, overlaps red, zones amber; lists the same findings |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 

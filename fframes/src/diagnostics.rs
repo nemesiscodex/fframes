@@ -91,12 +91,14 @@ pub enum Diagnostic {
     },
     /// A label covers part of a named element it does not belong to (`inspect --layout`).
     /// `covered` is the share of the element's painted area under the label, 0 to 1.
+    /// `bounds` is the overlap, `element_bounds` the visible box of the element.
     LabelCovers {
         label: String,
         element: String,
         covered: f32,
         label_on_top: bool,
         bounds: Bounds,
+        element_bounds: Bounds,
     },
     /// A label is further from its target than `limit` (`inspect --layout`).
     LabelDrift {

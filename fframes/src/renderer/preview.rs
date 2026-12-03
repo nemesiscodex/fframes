@@ -567,7 +567,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         renderer: &mut dyn FrameRenderer,
     ) -> FFramesRendererResult<(RgbaFrame, FrameReport)> {
         let mut rendered = None;
-        self.render_inspected_on(&[frame], renderer, 1, |pixels, report| {
+        self.render_inspected_on(&[frame], renderer, 1, None, |pixels, report| {
             rendered = Some((pixels, report));
             Ok(())
         })?;
@@ -616,7 +616,19 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         renderer: &mut dyn FrameRenderer,
         each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
-        self.render_inspected_on(frames, renderer, convert_threads(), each)
+        self.render_inspected_on(frames, renderer, convert_threads(), None, each)
+    }
+
+    /// [`Self::render_inspected_each`] that also checks the layout of every frame against
+    /// `rules` (`frame --layout`), see [`layout::check`].
+    pub fn render_inspected_layout_each(
+        &mut self,
+        frames: &[usize],
+        renderer: &mut dyn FrameRenderer,
+        rules: &LayoutRules,
+        each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.render_inspected_on(frames, renderer, convert_threads(), Some(rules), each)
     }
 
     fn render_inspected_on(
@@ -624,6 +636,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         frames: &[usize],
         renderer: &mut dyn FrameRenderer,
         threads: usize,
+        layout: Option<&LayoutRules>,
         mut each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
         self.configure_renderer_cache(renderer);
@@ -631,7 +644,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: true,
-            layout: None,
+            layout,
             threads,
             schedule: Schedule::Ahead,
         };
@@ -1116,6 +1129,7 @@ mod batch_tests {
             frames,
             &mut CpuFrameRenderer::default(),
             4,
+            None,
             |pixels, report| {
                 rendered.push((pixels, without_fonts(report)));
                 Ok(())

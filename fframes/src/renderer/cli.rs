@@ -20,10 +20,10 @@ use super::{
     continuity::{PopDetector, PopKind},
     element_labels::{self, LabelledElement},
     fframes_logger::FFramesLoggerVariant,
-    sheet,
+    layout_overlay, sheet,
 };
-use crate::diagnostics::Severity;
-use crate::layout::{Bounds, LayoutRules, Zone};
+use crate::diagnostics::{Diagnostic, Severity};
+use crate::layout::{self, Bounds, Layout, LayoutRules, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -172,6 +172,14 @@ pub struct FrameArgs {
     /// Outline every element that has an `id` and label it with its id (listed in --json).
     #[arg(long)]
     pub ids: bool,
+    /// Draw what `inspect --layout` checks and finds: label boxes (green passes, red
+    /// finding), their targets (blue), overlaps (red), keep-clear zones (amber). The
+    /// findings are listed like with `inspect --layout`.
+    #[arg(long)]
+    pub layout: bool,
+    /// A keep-clear zone for --layout, as in `inspect --zone`.
+    #[arg(long, value_parser = parse_zone, requires = "layout")]
+    pub zone: Vec<ZoneArg>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -927,27 +935,34 @@ fn frame<'a, 'm: 'a, V: Video>(
 
     let specs = resolve_frames(previewer, &args.at)?;
     let frames: Vec<usize> = specs.iter().map(|(_, frame)| *frame).collect();
+    let rules = args.layout.then(|| layout_rules::<V>(&args.zone));
+    // The overlays need the whole frame. Without them only the crop stays in memory until all
+    // frames are done, which is small also at a large zoom.
+    let overlaid = args.ids || args.layout;
     let mut rendered = Vec::with_capacity(frames.len());
-    previewer
-        .render_inspected_each(&frames, renderer, |mut pixels, report| {
-            // The labels of `--ids` need the whole frame. Without them only the crop stays in
-            // memory until all frames are done, which is small also at a large zoom.
-            if !args.ids
-                && let Some(crop) = args.crop
-            {
-                pixels = crop_frame::<V>(&pixels, crop);
-            }
-            rendered.push((pixels, report));
-            Ok(())
-        })
-        .map_err(err)?;
+    let mut keep = |mut pixels: RgbaFrame, report: FrameReport| {
+        if !overlaid && let Some(crop) = args.crop {
+            pixels = crop_frame::<V>(&pixels, crop);
+        }
+        rendered.push((pixels, report));
+        Ok(())
+    };
+    match &rules {
+        Some(rules) => previewer.render_inspected_layout_each(&frames, renderer, rules, &mut keep),
+        None => previewer.render_inspected_each(&frames, renderer, &mut keep),
+    }
+    .map_err(err)?;
 
     let mut results = Vec::new();
     let mut images = Vec::new();
     for ((spec, frame), (mut pixels, report)) in specs.into_iter().zip(rendered) {
-        let elements = if args.ids {
-            let tree = previewer.svg_tree(frame).map_err(err)?;
-            let mut elements = element_labels::labelled_elements(&tree);
+        let tree = if overlaid {
+            Some(previewer.svg_tree(frame).map_err(err)?)
+        } else {
+            None
+        };
+        let elements = if let Some(tree) = tree.as_ref().filter(|_| args.ids) {
+            let mut elements = element_labels::labelled_elements(tree);
             if let Some(crop) = args.crop {
                 elements.retain(|e| {
                     f64::from(e.x) < crop.x + crop.width
@@ -958,7 +973,7 @@ fn frame<'a, 'm: 'a, V: Video>(
             }
             pixels = element_labels::draw_labels(
                 &pixels,
-                &tree,
+                tree,
                 &elements,
                 previewer.font_db(),
                 previewer.options().default_font,
@@ -968,9 +983,23 @@ fn frame<'a, 'm: 'a, V: Video>(
         } else {
             None
         };
-        if args.ids
-            && let Some(crop) = args.crop
-        {
+        if let (Some(tree), Some(rules)) = (&tree, &rules) {
+            let layout = Layout::from_tree(tree);
+            let found: Vec<Diagnostic> = report
+                .diagnostics
+                .iter()
+                .map(|reported| reported.diagnostic.clone())
+                .collect();
+            pixels = layout_overlay::draw_marks(
+                &pixels,
+                layout.canvas(),
+                &layout::marks(&layout, rules, &found),
+                previewer.font_db(),
+                previewer.options().default_font,
+            )
+            .map_err(err)?;
+        }
+        if overlaid && let Some(crop) = args.crop {
             pixels = crop_frame::<V>(&pixels, crop);
         }
         let name = file_name(&spec);
@@ -2018,6 +2047,30 @@ mod tests {
             "--zone needs --layout"
         );
         assert!(parse_zone("1,2,3").is_err());
+
+        let cli = Cli::<NoArgs>::try_parse_from([
+            "video",
+            "frame",
+            "2.8s,5.8s",
+            "--layout",
+            "--zone",
+            "shorts",
+            "--zone",
+            "0,0,100,100:cam",
+        ])
+        .unwrap();
+        let Some(Command::Frame(args)) = cli.command else {
+            panic!("frame expected");
+        };
+        assert!(args.layout);
+        assert_eq!(
+            args.zone,
+            [ZoneArg::Shorts, zone("cam", 0., 0., 100., 100.)]
+        );
+        assert!(
+            Cli::<NoArgs>::try_parse_from(["video", "frame", "1s", "--zone", "shorts"]).is_err(),
+            "frame --zone needs --layout"
+        );
     }
 
     #[test]

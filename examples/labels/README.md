@@ -8,6 +8,7 @@ camera zooms. A hand-placed note (`.about("chef")`) covers the wall clock on pur
 ```bash
 cargo run --release -p labels-example -- inspect --layout   # reports the note over "clock"
 cargo run --release -p labels-example -- frame 2.8s --ids   # every id and label with its box
+cargo run --release -p labels-example -- frame 2.8s --layout   # what was checked, passed and failed
 ```
 
 The web editor draws labels where they were authored: `just run labels` shows the pill at the

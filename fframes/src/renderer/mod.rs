@@ -48,6 +48,8 @@ pub mod continuity;
 #[cfg(feature = "cpu_renderer")]
 pub mod element_labels;
 #[cfg(feature = "cpu_renderer")]
+pub mod layout_overlay;
+#[cfg(feature = "cpu_renderer")]
 pub mod sheet;
 
 #[cfg(feature = "cli")]
