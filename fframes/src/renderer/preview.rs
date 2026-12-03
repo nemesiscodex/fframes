@@ -4,6 +4,7 @@
 use super::FFramesRendererRuntime;
 use super::renderer_error::{FFramesRendererError, FFramesRendererResult};
 use crate::diagnostics::{self, Diagnostic};
+use crate::layout::Layout;
 use crate::{
     AudioTimelineSamples, Color, FFramesContext, Frame, RenderOptions, ResolvedRenderingTimeline,
     TextCache, TimeBase, TimelineIndex, Video, VideoDecodersWorker, VideoSize, usvgr,
@@ -430,6 +431,16 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     /// Calls `Video::render_frame` and converts the result.
     pub fn svg_tree(&mut self, frame: usize) -> FFramesRendererResult<usvgr::Tree> {
         self.convert_frame(frame, false)
+    }
+
+    /// The final box of every element of a frame.
+    ///
+    /// ```ignore
+    /// let layout = previewer.layout(frame)?;
+    /// let chef = layout.get("chef").unwrap().bounds();
+    /// ```
+    pub fn layout(&mut self, frame: usize) -> FFramesRendererResult<Layout> {
+        Ok(Layout::from_tree(&self.svg_tree(frame)?))
     }
 
     /// [`Self::svg_tree`] for a renderer, which may draw [`usvgr::Node::FastShape`] natively.
