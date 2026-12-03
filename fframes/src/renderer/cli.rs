@@ -20,10 +20,10 @@ use super::{
     continuity::{PopDetector, PopKind},
     element_labels::{self, LabelledElement},
     fframes_logger::FFramesLoggerVariant,
-    sheet,
+    layout_overlay, sheet,
 };
 use crate::diagnostics::Severity;
-use crate::layout::{Bounds, Zone};
+use crate::layout::{self, Bounds, Layout, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -172,6 +172,13 @@ pub struct FrameArgs {
     /// Outline every element that has an `id` and label it with its id (listed in --json).
     #[arg(long)]
     pub ids: bool,
+    /// Draw the facts of `inspect --layout`: label boxes (green with no fact, red named in
+    /// one), their targets (blue), overlaps (red), zones (amber). The facts are listed too.
+    #[arg(long)]
+    pub layout: bool,
+    /// A zone for --layout, as in `inspect --zone`.
+    #[arg(long, value_parser = parse_zone, requires = "layout")]
+    pub zone: Vec<Zone>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -901,27 +908,34 @@ fn frame<'a, 'm: 'a, V: Video>(
 
     let specs = resolve_frames(previewer, &args.at)?;
     let frames: Vec<usize> = specs.iter().map(|(_, frame)| *frame).collect();
+    // The overlays need the whole frame. Without them only the crop stays in memory until all
+    // frames are done, which is small also at a large zoom.
+    let overlaid = args.ids || args.layout;
     let mut rendered = Vec::with_capacity(frames.len());
-    previewer
-        .render_inspected_each(&frames, renderer, |mut pixels, report| {
-            // The labels of `--ids` need the whole frame. Without them only the crop stays in
-            // memory until all frames are done, which is small also at a large zoom.
-            if !args.ids
-                && let Some(crop) = args.crop
-            {
-                pixels = crop_frame::<V>(&pixels, crop);
-            }
-            rendered.push((pixels, report));
-            Ok(())
-        })
-        .map_err(err)?;
+    let mut keep = |mut pixels: RgbaFrame, report: FrameReport| {
+        if !overlaid && let Some(crop) = args.crop {
+            pixels = crop_frame::<V>(&pixels, crop);
+        }
+        rendered.push((pixels, report));
+        Ok(())
+    };
+    if args.layout {
+        previewer.render_inspected_layout_each(&frames, renderer, &args.zone, &mut keep)
+    } else {
+        previewer.render_inspected_each(&frames, renderer, &mut keep)
+    }
+    .map_err(err)?;
 
     let mut results = Vec::new();
     let mut images = Vec::new();
     for ((spec, frame), (mut pixels, report)) in specs.into_iter().zip(rendered) {
-        let elements = if args.ids {
-            let tree = previewer.svg_tree(frame).map_err(err)?;
-            let mut elements = element_labels::labelled_elements(&tree);
+        let tree = if overlaid {
+            Some(previewer.svg_tree(frame).map_err(err)?)
+        } else {
+            None
+        };
+        let elements = if let Some(tree) = tree.as_ref().filter(|_| args.ids) {
+            let mut elements = element_labels::labelled_elements(tree);
             if let Some(crop) = args.crop {
                 elements.retain(|e| {
                     f64::from(e.x) < crop.x + crop.width
@@ -932,7 +946,7 @@ fn frame<'a, 'm: 'a, V: Video>(
             }
             pixels = element_labels::draw_labels(
                 &pixels,
-                &tree,
+                tree,
                 &elements,
                 previewer.font_db(),
                 previewer.options().default_font,
@@ -942,9 +956,25 @@ fn frame<'a, 'm: 'a, V: Video>(
         } else {
             None
         };
-        if args.ids
-            && let Some(crop) = args.crop
+        if args.layout
+            && let Some(tree) = &tree
         {
+            let layout = Layout::from_tree(tree);
+            let found: Vec<_> = report
+                .diagnostics
+                .iter()
+                .map(|reported| reported.diagnostic.clone())
+                .collect();
+            pixels = layout_overlay::draw_marks(
+                &pixels,
+                layout.canvas(),
+                &layout::marks(&layout, &args.zone, &found),
+                previewer.font_db(),
+                previewer.options().default_font,
+            )
+            .map_err(err)?;
+        }
+        if overlaid && let Some(crop) = args.crop {
             pixels = crop_frame::<V>(&pixels, crop);
         }
         let name = file_name(&spec);
@@ -2096,31 +2126,36 @@ mod tests {
             name: name.into(),
             bounds: Bounds::new(x, y, w, h),
         };
-        let cli = Cli::<NoArgs>::try_parse_from([
-            "video",
-            "inspect",
-            "--layout",
-            "--zone",
-            "1536,0,384,253:webcam",
-            "--zone",
-            "10,10,100,100",
-            "1s",
-        ])
-        .unwrap();
-        let Some(Command::Inspect(args)) = cli.command else {
-            panic!("inspect expected");
-        };
-        assert_eq!(
-            args.zone,
-            [
-                zone("webcam", 1536., 0., 384., 253.),
-                zone("10,10,100,100", 10., 10., 100., 100.),
-            ]
-        );
-        assert!(
-            Cli::<NoArgs>::try_parse_from(["video", "inspect", "1s", "--zone", "0,0,1,1"]).is_err(),
-            "--zone needs --layout"
-        );
+        for command in ["inspect", "frame"] {
+            let cli = Cli::<NoArgs>::try_parse_from([
+                "video",
+                command,
+                "--layout",
+                "--zone",
+                "1536,0,384,253:webcam",
+                "--zone",
+                "10,10,100,100",
+                "1s",
+            ])
+            .unwrap();
+            let zones = match cli.command {
+                Some(Command::Inspect(args)) => args.zone,
+                Some(Command::Frame(args)) => args.zone,
+                _ => panic!("{command} expected"),
+            };
+            assert_eq!(
+                zones,
+                [
+                    zone("webcam", 1536., 0., 384., 253.),
+                    zone("10,10,100,100", 10., 10., 100., 100.),
+                ]
+            );
+            assert!(
+                Cli::<NoArgs>::try_parse_from(["video", command, "1s", "--zone", "0,0,1,1"])
+                    .is_err(),
+                "--zone needs --layout"
+            );
+        }
         assert!(parse_zone("1,2,3").is_err());
     }
 

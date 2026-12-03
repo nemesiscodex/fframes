@@ -30,11 +30,13 @@
 //! were authored.
 mod check;
 mod index;
+mod marks;
 mod resolve;
 mod role;
 
 pub use check::*;
 pub use index::*;
+pub use marks::*;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 pub(crate) use resolve::number_pins;
 #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
