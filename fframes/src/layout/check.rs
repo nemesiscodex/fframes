@@ -186,13 +186,16 @@ impl Checked<'_> {
         leaves
     }
 
-    /// The share of the painted area of `leaves` under `body`, `None` below the minimum area.
-    fn covered(leaves: &[Bounds], body: &Bounds) -> Option<f32> {
+    /// The share of the painted area of `leaves` under the painted leaves `by`, `None` below
+    /// the minimum area.
+    fn covered(leaves: &[Bounds], by: &[Bounds]) -> Option<f32> {
         let total: f32 = leaves.iter().map(Bounds::area).sum();
         let under: f32 = leaves
             .iter()
-            .filter_map(|leaf| leaf.intersect(body))
-            .map(|part| part.area())
+            .map(|leaf| {
+                let parts: Vec<Bounds> = by.iter().filter_map(|b| b.intersect(leaf)).collect();
+                union_area(&parts)
+            })
             .sum();
         (total >= MIN_COVERED_AREA).then_some(under / total)
     }
@@ -276,6 +279,7 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let elements = layout.elements();
     let labels: Vec<(usize, &Relation, Bounds)> = checked.labels().collect();
     for &(label, relation, body) in &labels {
+        let own = checked.leaves(label);
         let target = checked.target(relation);
         let related = |index: usize| {
             layout.is_within(index, label)
@@ -305,18 +309,12 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
             }
 
             let leaves = checked.leaves(index);
+            let area = |leaves: &[Bounds]| leaves.iter().map(Bounds::area).sum::<f32>();
             let covered = match element.kind {
-                ElementKind::Label { .. } => {
-                    let own = checked.leaves(label);
-                    let area = |leaves: &[Bounds]| leaves.iter().map(Bounds::area).sum::<f32>();
-                    let other_body = checked.visible(index).unwrap_or(body);
-                    if area(&own) < area(&leaves) {
-                        Checked::covered(&own, &other_body)
-                    } else {
-                        Checked::covered(&leaves, &body)
-                    }
+                ElementKind::Label { .. } if area(&own) < area(&leaves) => {
+                    Checked::covered(&own, &leaves)
                 }
-                _ => Checked::covered(&leaves, &body),
+                _ => Checked::covered(&leaves, &own),
             };
             let Some(covered) = covered.filter(|&covered| covered >= COVERED) else {
                 continue;
@@ -333,6 +331,31 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
             });
         }
     }
+}
+
+/// The area of the union of `rects`, where they overlap counted once.
+fn union_area(rects: &[Bounds]) -> f32 {
+    let mut xs: Vec<f32> = rects.iter().flat_map(|r| [r.left(), r.right()]).collect();
+    xs.sort_by(f32::total_cmp);
+    xs.dedup();
+    xs.windows(2)
+        .map(|strip| {
+            let (left, right) = (strip[0], strip[1]);
+            let mut spans: Vec<(f32, f32)> = rects
+                .iter()
+                .filter(|r| r.left() <= left && r.right() >= right)
+                .map(|r| (r.top(), r.bottom()))
+                .collect();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut height = 0.;
+            let mut reached = f32::NEG_INFINITY;
+            for (top, bottom) in spans {
+                height += (bottom - top.max(reached)).max(0.);
+                reached = reached.max(bottom);
+            }
+            height * (right - left)
+        })
+        .sum()
 }
 
 fn label_drift(checked: &Checked, found: &mut Vec<Diagnostic>) {
@@ -580,6 +603,28 @@ mod tests {
         let cover = || svgr!(<rect x="880" y="40" width="300" height="100" fill="#fff" />);
         assert_eq!(overlapping_texts_around(cover(), true), vec![]);
         assert_eq!(overlapping_texts_around(cover(), false), vec![]);
+    }
+
+    #[test]
+    fn what_shows_through_the_gap_of_a_label_is_not_covered() {
+        let badges = svgr!(
+            <g>
+                <rect x="100" y="700" width="90" height="30" fill="#111" />
+                <rect x="400" y="700" width="90" height="30" fill="#111" />
+            </g>
+        );
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="dot" x="250" y="705" width="20" height="20" fill="#f00" />
+                <rect id="under" x="150" y="705" width="20" height="20" fill="#f00" />
+                {label("tags", badges)}
+            </svg>
+        ));
+        assert!(
+            matches!(&found[..], [Diagnostic::LabelCovers { label, element, covered, .. }]
+                if label == "tags" && element == "under" && (*covered - 1.).abs() < 1e-3),
+            "{found:?}"
+        );
     }
 
     #[test]
