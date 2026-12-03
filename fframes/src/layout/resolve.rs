@@ -2,7 +2,7 @@
 //! frame, written into the frame before it is converted again.
 use std::collections::HashMap;
 
-use super::{Bounds, Edge, ElementKind, Layout, LookupError, Pinned, Relation, role};
+use super::{Bounds, Edge, ElementKind, Layout, LookupError, MIN_OPACITY, Pinned, Relation, role};
 use crate::diagnostics::{self, Diagnostic};
 
 /// What is written into a label's wrapper `<g>`.
@@ -27,9 +27,6 @@ pub(crate) struct Plan {
     pub(crate) placements: Vec<Placement>,
     pub(crate) problems: Vec<Diagnostic>,
 }
-
-/// Below this opacity a target counts as not shown, and labels pinned to it are not drawn.
-pub(crate) const MIN_TARGET_OPACITY: f32 = 0.2;
 
 /// The plan for a converted frame whose pinned labels are numbered, `None` when none is
 /// left to place. Problems go to the diagnostics collector.
@@ -56,10 +53,13 @@ pub(crate) fn place(width: f32, height: f32, target: Bounds, pinned: &Pinned) ->
     Bounds::new(x + pinned.offset.0, y + pinned.offset.1, width, height)
 }
 
-/// Whether labels pinned to the element can show: it is on the canvas and not faded out.
+/// Whether labels pinned to the element can show: a part of it that is not faded out is on
+/// the canvas.
 pub(crate) fn is_shown(layout: &Layout, index: usize) -> bool {
-    let element = &layout.elements()[index];
-    element.opacity >= MIN_TARGET_OPACITY && element.visible_bounds.is_some()
+    layout.painted_parts(index).any(|part| {
+        let part = &layout.elements()[part];
+        part.opacity >= MIN_OPACITY && part.visible_bounds.is_some()
+    })
 }
 
 /// The screen offset of each placed label: it moves everything inside it.
@@ -89,23 +89,14 @@ fn is_shown_after(layout: &Layout, moved: &Moved, index: usize) -> bool {
         Some(clip) => clip.intersect(&canvas),
         None => Some(canvas),
     };
-    let Some(area) = area.filter(|_| elements[index].opacity >= MIN_TARGET_OPACITY) else {
+    let Some(area) = area else {
         return false;
     };
     let (dx, dy) = shift(layout, moved, index);
-    let mut leaf = index;
-    while leaf < elements[index].subtree_end {
-        let element = &elements[leaf];
-        if leaf != index && matches!(element.kind, ElementKind::Label { .. }) {
-            leaf = element.subtree_end;
-            continue;
-        }
-        if element.painted && element.bounds.translate(dx, dy).intersect(&area).is_some() {
-            return true;
-        }
-        leaf += 1;
-    }
-    false
+    layout.painted_parts(index).any(|part| {
+        let part = &elements[part];
+        part.opacity >= MIN_OPACITY && part.bounds.translate(dx, dy).intersect(&area).is_some()
+    })
 }
 
 fn round(value: f32) -> f32 {
@@ -644,6 +635,40 @@ mod tests {
             assert_eq!(found, vec![]);
         }
         assert!(frame(0.2, 320.).0.get("pill").is_ok());
+    }
+
+    #[test]
+    fn faint_parts_do_not_widen_a_target_or_show_it() {
+        // The Railway clock: its flash ring is drawn every frame, at opacity 0 between flashes.
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                <g id="clock">
+                    <rect x="320" y="240" width="100" height="80" fill="#000" />
+                    <rect x="280" y="200" width="180" height="160" fill="none" stroke="#f00" stroke-width="6" opacity="0" />
+                    <rect x="300" y="180" width="140" height="160" fill="none" stroke="#f00" stroke-width="6" stroke-opacity="0.1" />
+                </g>
+                <g id="ghost">
+                    <rect x="600" y="240" width="100" height="80" fill="#000" opacity="0.1" />
+                </g>
+                {label("pill", pill()).pin_to("clock", Edge::Top, 10.)}
+                {label("boo", pill()).pin_to("ghost", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert_box(&layout, "pill", Bounds::new(330., 210., 80., 20.));
+        assert_eq!(layout.get("boo").unwrap_err(), LookupError::Missing);
+
+        // A whole target fading keeps its box, the label fades with nothing.
+        let (layout, _) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                <g id="clock" opacity="0.5">
+                    <rect x="320" y="240" width="100" height="80" fill="#000" />
+                    <rect x="300" y="180" width="140" height="160" fill="none" stroke="#f00" stroke-width="6" stroke-opacity="0.3" />
+                </g>
+                {label("pill", pill()).pin_to("clock", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_box(&layout, "pill", Bounds::new(330., 147., 80., 20.));
     }
 
     #[test]

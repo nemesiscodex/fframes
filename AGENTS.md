@@ -455,8 +455,10 @@ fframes::svgr!(<svg ...>
   `.along(0..1)` slides it along the edge, `.offset(dx, dy)` moves it after placing.
 - A label at the root keeps its size while the camera zooms; one inside the camera layer
   scales with it, the gap stays in screen units either way.
-- If the target is not on screen or below 0.2 opacity the label is not drawn. A missing or
-  duplicated target id hides it too, and `inspect` reports it.
+- If no part of the target is on screen at 0.2 opacity or more (its groups' opacity times its
+  paint's), the label is not drawn. A part fainter than a fifth of the target's opacity (an
+  outline drawn at 0 between flashes) does not widen its box. A missing or duplicated target
+  id hides the label too, and `inspect` reports it.
 - `label(name, card).about(target)` leaves a hand-placed label where it is but tells
   `inspect --layout` what it labels; `keep_clear(name, picture)` marks a zone text must stay
   out of (a webcam corner).

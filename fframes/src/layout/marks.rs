@@ -2,7 +2,7 @@
 //! one list of marks for a drawer to paint over the frame.
 use std::collections::HashMap;
 
-use super::check::takes_part;
+use super::check::checked_boxes;
 use super::{Bounds, ElementKind, Layout, LayoutRules, Relation, resolve};
 use crate::diagnostics::Diagnostic;
 
@@ -36,12 +36,14 @@ pub enum MarkKind {
 /// and the findings in it (`found`, the frame's diagnostics).
 pub fn marks(layout: &Layout, rules: &LayoutRules, found: &[Diagnostic]) -> Vec<Mark> {
     let elements = layout.elements();
+    let visible = checked_boxes(layout);
     let mark = |kind, bounds, tag: Option<String>| Mark { kind, bounds, tag };
 
     let drawn_zones = elements
         .iter()
-        .filter(|e| e.kind == ElementKind::Zone && takes_part(e))
-        .filter_map(|e| Some((e.name.as_deref()?.to_owned(), e.visible_bounds?)));
+        .zip(&visible)
+        .filter(|(e, _)| e.kind == ElementKind::Zone)
+        .filter_map(|(e, visible)| Some((e.name.as_deref()?.to_owned(), (*visible)?)));
     let given_zones = rules.zones.iter().map(|z| (z.name.clone(), z.bounds));
     let mut marks: Vec<Mark> = drawn_zones
         .chain(given_zones)
@@ -118,12 +120,10 @@ pub fn marks(layout: &Layout, rules: &LayoutRules, found: &[Diagnostic]) -> Vec<
     let mut targets = Vec::new();
     let mut links = Vec::new();
     let mut labels = Vec::new();
-    for element in elements.iter().filter(|e| takes_part(e)) {
-        let (ElementKind::Label { relation }, Some(name), Some(body)) = (
-            &element.kind,
-            element.name.as_deref(),
-            element.visible_bounds,
-        ) else {
+    for (element, visible) in elements.iter().zip(&visible) {
+        let (ElementKind::Label { relation }, Some(name), Some(body)) =
+            (&element.kind, element.name.as_deref(), *visible)
+        else {
             continue;
         };
         let target = match relation {

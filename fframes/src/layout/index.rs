@@ -5,7 +5,7 @@ use std::ops::Range;
 use serde::Serialize;
 
 use super::role::{self, Role};
-use super::{Bounds, Relation};
+use super::{Bounds, MIN_OPACITY, Relation};
 
 /// Every element of a converted frame in paint order, with exact boxes. Built by one walk
 /// over the tree.
@@ -25,9 +25,11 @@ pub struct Element {
     pub name: Option<Box<str>>,
     pub kind: ElementKind,
     /// The box after all transforms: the line box of the shaped text (the advance of its
-    /// glyphs by the font's ascent and descent, not the ink), the stroke box of a shape,
-    /// the union of the children of a group without the labels in it (a label is not part
-    /// of what it is drawn in). Clip paths and the canvas do not cut it.
+    /// glyphs by the font's ascent and descent, not the ink), the stroke box of a shape.
+    /// For a group, the union of its painted parts without the labels in it (a label is not
+    /// part of what it is drawn in), leaving out parts at less than a fifth of the group's
+    /// opacity (an outline drawn at 0 between flashes); of all of them when every part is
+    /// that faint. Clip paths and the canvas do not cut it.
     pub bounds: Bounds,
     /// The painted part of [`Element::bounds`] that is left on the canvas, cut by the box of
     /// every clip path above it. An approximation: a round clip path cuts like its box.
@@ -164,6 +166,12 @@ impl Layout {
         index == ancestor || self.descendants(ancestor).contains(&index)
     }
 
+    /// The leaves of `index` that paint something somewhere (itself when it is one), without
+    /// the labels drawn inside it.
+    pub(crate) fn painted_parts(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        parts(&self.elements, index).filter(|&part| self.elements[part].painted)
+    }
+
     /// The groups above `index`, nearest first.
     pub(crate) fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(self.elements[index].parent, |&i| self.elements[i].parent)
@@ -187,6 +195,28 @@ struct Walk<'v> {
 
 fn has_geometry(bounds: &Bounds) -> bool {
     bounds.width > 0. || bounds.height > 0.
+}
+
+/// The text, shapes and images of `index` (itself when it is one), without the labels drawn
+/// inside it.
+fn parts(elements: &[Element], index: usize) -> impl Iterator<Item = usize> + '_ {
+    let end = elements[index].subtree_end;
+    let mut next = index;
+    std::iter::from_fn(move || {
+        while next < end {
+            let at = next;
+            let element = &elements[at];
+            if at != index && matches!(element.kind, ElementKind::Label { .. }) {
+                next = element.subtree_end;
+                continue;
+            }
+            next += 1;
+            if element.is_painted() {
+                return Some(at);
+            }
+        }
+        None
+    })
 }
 
 fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
@@ -337,25 +367,23 @@ impl Walk<'_> {
             },
         );
 
-        let end = self.elements.len();
-        let mut bounds: Option<Bounds> = None;
-        let mut visible: Option<Bounds> = None;
-        let mut child = index + 1;
-        while child < end {
-            let element = &self.elements[child];
-            child = element.subtree_end;
-            if matches!(element.kind, ElementKind::Label { .. }) {
-                continue;
-            }
-            if has_geometry(&element.bounds) {
-                bounds = Some(bounds.map_or(element.bounds, |b| b.union(&element.bounds)));
-            }
-            if let Some(v) = element.visible_bounds {
-                visible = Some(visible.map_or(v, |b| b.union(&v)));
-            }
-        }
+        self.elements[index].subtree_end = self.elements.len();
+        let elements = &self.elements;
+        let all = || parts(elements, index).map(|part| &elements[part]);
+        let seen = |part: &&Element| part.painted && part.opacity >= MIN_OPACITY * opacity;
+        let union = |boxes: &mut dyn Iterator<Item = Bounds>| boxes.reduce(|a, b| a.union(&b));
+        let (bounds, visible) = if all().any(|part| seen(&part)) {
+            (
+                union(&mut all().filter(seen).map(|part| part.bounds)),
+                union(&mut all().filter(seen).filter_map(|part| part.visible_bounds)),
+            )
+        } else {
+            (
+                union(&mut all().map(|part| part.bounds).filter(has_geometry)),
+                union(&mut all().filter_map(|part| part.visible_bounds)),
+            )
+        };
         let element = &mut self.elements[index];
-        element.subtree_end = end;
         element.transform = group.transform();
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);

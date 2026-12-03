@@ -47,6 +47,10 @@ use serde::Serialize;
 
 use crate::Svgr;
 
+/// Below this opacity a painted part is not seen: it does not show a pin target, widen its
+/// box or take part in the checks (a fading ghost, a shadow layer, an outline drawn at 0).
+pub(crate) const MIN_OPACITY: f32 = 0.2;
+
 /// Which side of the target a pinned label goes to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]

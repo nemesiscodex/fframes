@@ -2,18 +2,17 @@
 //!
 //! Every rule shares three choices that keep the findings precise enough to act on:
 //!
-//! - an element takes part only at an opacity of at least 0.2 and with a visible box; masked
-//!   content does not take part, its painted area cannot be told from boxes,
+//! - a painted part (text, shape, image) takes part only at an effective opacity (its groups'
+//!   times its paint's) of at least 0.2 and with a visible box, and a group only through such
+//!   parts; masked content does not take part, its painted area cannot be told from boxes,
 //! - text is never compared with an unnamed shape, so a card's backing never collides with
 //!   the card's own text,
 //! - what is painted counts, not group boxes: a label over the empty part of a sparse group
 //!   is not on it.
 use super::resolve::{self, place};
-use super::{Bounds, Element, ElementKind, Layout, Relation};
+use super::{Bounds, Element, ElementKind, Layout, MIN_OPACITY, Relation};
 use crate::diagnostics::Diagnostic;
 
-/// Below this opacity an element is not checked (a fading ghost, a shadow layer).
-const MIN_OPACITY: f32 = 0.2;
 /// A shape with a fill at least this opaque hides text painted under it.
 const OPAQUE: f32 = 0.9;
 /// Texts overlap when the overlap is wider than this...
@@ -120,7 +119,7 @@ pub fn check(layout: &Layout, rules: &LayoutRules) -> Vec<Diagnostic> {
     let checked = Checked {
         layout,
         rules,
-        takes_part: layout.elements().iter().map(takes_part).collect(),
+        visible: checked_boxes(layout),
     };
     let mut found = Vec::new();
     for rule in RULES {
@@ -129,9 +128,24 @@ pub fn check(layout: &Layout, rules: &LayoutRules) -> Vec<Diagnostic> {
     found
 }
 
-/// Whether the rules look at `element` at all, see the module documentation.
-pub(super) fn takes_part(element: &Element) -> bool {
-    element.opacity >= MIN_OPACITY && element.visible_bounds.is_some() && !element.masked
+/// The visible box of every element as the rules see it, `None` for one that takes no part,
+/// see the module documentation. A group or label takes part through its painted parts
+/// alone: a wrapper at full opacity whose parts all fade out is not seen.
+pub(super) fn checked_boxes(layout: &Layout) -> Vec<Option<Bounds>> {
+    let elements = layout.elements();
+    let seen = |part: &Element| {
+        (part.opacity >= MIN_OPACITY && !part.masked)
+            .then_some(part.visible_bounds)
+            .flatten()
+    };
+    (0..elements.len())
+        .map(|index| {
+            layout
+                .painted_parts(index)
+                .filter_map(|part| seen(&elements[part]))
+                .reduce(|a, b| a.union(&b))
+        })
+        .collect()
 }
 
 /// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
@@ -156,7 +170,7 @@ pub(crate) fn name_text_owners(layout: &Layout, diagnostics: &mut [Diagnostic]) 
 struct Checked<'l> {
     layout: &'l Layout,
     rules: &'l LayoutRules,
-    takes_part: Vec<bool>,
+    visible: Vec<Option<Bounds>>,
 }
 
 impl Checked<'_> {
@@ -174,11 +188,7 @@ impl Checked<'_> {
     }
 
     fn visible(&self, index: usize) -> Option<Bounds> {
-        if self.takes_part[index] {
-            self.layout.elements()[index].visible_bounds
-        } else {
-            None
-        }
+        self.visible[index]
     }
 
     fn texts(&self) -> impl Iterator<Item = (usize, &str, Bounds)> + '_ {
@@ -207,24 +217,10 @@ impl Checked<'_> {
 
     /// The painted leaves of `root` that take part, without the labels drawn inside it.
     fn leaves(&self, root: usize) -> Vec<Bounds> {
-        let elements = self.layout.elements();
-        let mut leaves = Vec::new();
-        let mut index = root;
-        let end = elements[root].subtree_end;
-        while index < end {
-            let element = &elements[index];
-            if index != root && matches!(element.kind, ElementKind::Label { .. }) {
-                index = element.subtree_end;
-                continue;
-            }
-            if element.is_painted()
-                && let Some(visible) = self.visible(index)
-            {
-                leaves.push(visible);
-            }
-            index += 1;
-        }
-        leaves
+        self.layout
+            .painted_parts(root)
+            .filter_map(|part| self.visible(part))
+            .collect()
     }
 
     /// The share of the painted area of `leaves` under the painted leaves `by`, `None` below
@@ -707,6 +703,42 @@ mod tests {
         let faded =
             room(svgr!(<g opacity="0.19">{label("pstack", pill(730., 170., "pstack"))}</g>));
         assert_eq!(checked(faded), vec![]);
+    }
+
+    #[test]
+    fn a_label_faded_through_its_parts_takes_no_part() {
+        // The Railway rail fading out: the wrapper stays at 1, the box is at 0.088 and the
+        // words at 0.
+        let rail = svgr!(
+            <g>
+                <g opacity="0.088">
+                    <rect x="700" y="150" width="400" height="120" fill="#111" />
+                </g>
+                <text x="720" y="200" font-size="30" fill="#fff" opacity="0">"now holds"</text>
+            </g>
+        );
+        let (options, fontdb) = dm_sans();
+        let tree = room(svgr!(
+            <g>
+                {label("rail", rail)}
+                {label("pill", pill(1000., 160., "pill"))}
+            </g>
+        ))
+        .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
+        .unwrap();
+        let layout = Layout::from_tree(&tree);
+        let rules = LayoutRules::default();
+        let found = check(&layout, &rules);
+        assert_eq!(found, vec![], "{found:?}");
+        let drawn: Vec<_> = crate::layout::marks(&layout, &rules, &found)
+            .into_iter()
+            .filter_map(|mark| mark.tag)
+            .collect();
+        assert_eq!(
+            drawn,
+            ["pill"],
+            "the overlay draws no box for the faded rail"
+        );
     }
 
     #[test]
