@@ -1,10 +1,14 @@
 //! Outlines and labels the elements of a frame that have an `id`, to tell which shape is which
 //! in a rendered PNG (`frame --ids`).
-use super::{FFramesRendererError, FFramesRendererResult, RgbaFrame, sheet};
-use crate::usvgr;
-use serde::Serialize;
+use std::collections::HashMap;
 use std::fmt::Write as _;
+
+use serde::Serialize;
 use usvgr::tiny_skia_path::PathSegment;
+
+use super::{FFramesRendererError, FFramesRendererResult, RgbaFrame, sheet};
+use crate::layout::{ElementKind, Layout};
+use crate::usvgr;
 
 /// More labels than this make the picture unreadable; the rest are listed, not drawn.
 const MAX_LABELS: usize = 400;
@@ -41,53 +45,51 @@ fn path_data(path: &usvgr::tiny_skia_path::Path, transform: usvgr::Transform) ->
     Some(data)
 }
 
-fn collect(group: &usvgr::Group, out: &mut Vec<LabelledElement>) {
-    for node in group.children() {
-        if let usvgr::Node::Group(child) = node
-            && child.opacity().get() == 0.
-        {
-            continue;
-        }
-        let id = node.id();
-        if !id.is_empty() {
-            let bbox = node.abs_bounding_box();
-            if bbox.width().is_finite() && bbox.height().is_finite() {
-                let (kind, outline) = match node {
-                    usvgr::Node::Path(path) => {
-                        ("path", path_data(path.data(), path.abs_transform()))
-                    }
-                    usvgr::Node::FastShape(shape) => (
-                        "path",
-                        shape
-                            .to_path()
-                            .and_then(|path| path_data(path.data(), path.abs_transform())),
-                    ),
-                    usvgr::Node::Group(_) => ("group", None),
-                    usvgr::Node::Image(_) => ("image", None),
-                    usvgr::Node::Text(_) => ("text", None),
-                };
-                out.push(LabelledElement {
-                    id: id.to_owned(),
-                    kind,
-                    x: bbox.x(),
-                    y: bbox.y(),
-                    width: bbox.width(),
-                    height: bbox.height(),
-                    outline,
-                });
-            }
-        }
-        if let usvgr::Node::Group(child) = node {
-            collect(child, out);
-        }
-    }
-}
-
-/// Every element of `tree` with a non-empty `id`, in drawing order.
+/// Every element of `tree` with a non-empty `id`, in drawing order, except inside groups at
+/// opacity 0.
 pub fn labelled_elements(tree: &usvgr::Tree) -> Vec<LabelledElement> {
-    let mut elements = Vec::new();
-    collect(tree.root(), &mut elements);
+    let mut outlines = HashMap::new();
+    let layout = Layout::build(tree, &mut |index, node| {
+        let path = match node {
+            usvgr::Node::Path(path) if !path.id().is_empty() => Some(path.as_ref().clone()),
+            usvgr::Node::FastShape(shape) if !shape.path().id().is_empty() => shape.to_path(),
+            _ => None,
+        };
+        if let Some(outline) = path.and_then(|path| path_data(path.data(), path.abs_transform())) {
+            outlines.insert(index, outline);
+        }
+    });
+    let elements = layout.elements();
     elements
+        .iter()
+        .enumerate()
+        .filter(|(_, element)| {
+            let groups_opacity = match element.kind {
+                ElementKind::Group => element.opacity,
+                _ => element.parent.map_or(1., |parent| elements[parent].opacity),
+            };
+            groups_opacity > 0. && element.bounds.to_array().iter().all(|v| v.is_finite())
+        })
+        .filter_map(|(index, element)| {
+            let id = element.name.as_deref()?;
+            let kind = match element.kind {
+                ElementKind::Shape { .. } => "path",
+                ElementKind::Group => "group",
+                ElementKind::Image => "image",
+                ElementKind::Text { .. } => "text",
+            };
+            let bounds = element.bounds;
+            Some(LabelledElement {
+                id: id.to_owned(),
+                kind,
+                x: bounds.x,
+                y: bounds.y,
+                width: bounds.width,
+                height: bounds.height,
+                outline: outlines.remove(&index),
+            })
+        })
+        .collect()
 }
 
 fn escape_xml(text: &str) -> String {
