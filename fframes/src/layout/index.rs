@@ -58,6 +58,9 @@ pub struct Element {
     pub(crate) transform: usvgr::Transform,
     /// The `id` of a label's or zone's wrapper as written.
     pub(crate) role_id: Option<Box<str>>,
+    /// The ink of a text: a box per contour of its glyph outlines, after all transforms, a
+    /// little larger than a curve (it holds the control points). Empty for anything else.
+    pub(crate) ink: Vec<Bounds>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -326,6 +329,14 @@ impl Walk<'_> {
             abs_transform,
             transform: usvgr::Transform::identity(),
             role_id,
+            ink: match node {
+                usvgr::Node::Text(text) => {
+                    let mut ink = Vec::new();
+                    glyph_boxes(text.flattened(), &mut ink);
+                    ink
+                }
+                _ => Vec::new(),
+            },
         });
         (self.visit)(index, node);
 
@@ -388,6 +399,50 @@ impl Walk<'_> {
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);
+        }
+    }
+}
+
+/// The boxes of the contours of the glyph outlines in a text's flattened group, see
+/// [`Element::ink`].
+fn glyph_boxes(group: &usvgr::Group, ink: &mut Vec<Bounds>) {
+    use usvgr::tiny_skia_path::PathSegment;
+
+    for node in group.children() {
+        match node {
+            usvgr::Node::Path(path) if path.visibility() == usvgr::Visibility::Visible => {
+                let transform = path.abs_transform();
+                let mut push = |points: &[usvgr::tiny_skia_path::Point]| {
+                    let rect = usvgr::tiny_skia_path::Rect::from_points(points)
+                        .and_then(|rect| rect.transform(transform))
+                        .and_then(Bounds::from_rect);
+                    ink.extend(rect);
+                };
+                let mut contour = Vec::new();
+                for segment in path.data().segments() {
+                    match segment {
+                        PathSegment::MoveTo(point) => {
+                            if contour.len() > 1 {
+                                push(&contour);
+                            }
+                            contour.clear();
+                            contour.push(point);
+                        }
+                        PathSegment::LineTo(point) => contour.push(point),
+                        PathSegment::QuadTo(control, point) => contour.extend([control, point]),
+                        PathSegment::CubicTo(first, second, point) => {
+                            contour.extend([first, second, point]);
+                        }
+                        PathSegment::Close => {}
+                    }
+                }
+                if contour.len() > 1 {
+                    push(&contour);
+                }
+            }
+            usvgr::Node::Image(image) => ink.extend(Bounds::from_rect(image.abs_bounding_box())),
+            usvgr::Node::Group(group) => glyph_boxes(group, ink),
+            _ => {}
         }
     }
 }

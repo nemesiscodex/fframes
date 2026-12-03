@@ -15,11 +15,10 @@ use crate::diagnostics::Diagnostic;
 
 /// A shape with a fill at least this opaque hides text painted under it.
 const OPAQUE: f32 = 0.9;
-/// Texts overlap when the overlap is wider than this...
-const TEXT_OVERLAP_WIDTH: f32 = 2.;
-/// ...and taller than this share of the smaller text's line box. Line boxes of one paragraph
-/// with tight leading overlap a little.
-const TEXT_OVERLAP_HEIGHT: f32 = 0.25;
+/// Glyph boxes touch when their common part is wider and taller than this: text is compared
+/// by its ink, so the line boxes of a title set with tight leading, or of letters set one by
+/// one, may overlap.
+const INK_OVERLAP: f32 = 1.;
 /// Two texts with equal content this close (as a share of their height) are a shadow or an
 /// outline copy.
 const SHADOW_OFFSET: f32 = 0.15;
@@ -29,9 +28,6 @@ const COVERED: f32 = 0.25;
 const MIN_COVERED_AREA: f32 = 16.;
 /// A pinned label further than this from where its pin puts it has drifted.
 const PIN_TOLERANCE: f32 = 2.;
-/// Text boxes are shrunk by this before they are tested against zones (overlaps.py's
-/// `SHRINK`): a line box grazing a zone's edge is not text inside it.
-const ZONE_SHRINK: f32 = 3.;
 
 /// What `inspect --layout` checks against besides the frame.
 #[derive(Debug, Clone, Default)]
@@ -204,6 +200,25 @@ impl Checked<'_> {
             })
     }
 
+    /// The glyph boxes of a text left on the canvas and inside its clip paths, empty when it
+    /// takes no part.
+    fn ink(&self, text: usize) -> Vec<Bounds> {
+        let element = &self.layout.elements()[text];
+        let canvas = self.layout.canvas();
+        let area = match element.clip {
+            Some(clip) => clip.intersect(&canvas),
+            None => Some(canvas),
+        };
+        let Some(area) = area.filter(|_| self.visible(text).is_some()) else {
+            return Vec::new();
+        };
+        element
+            .ink
+            .iter()
+            .filter_map(|glyph| glyph.intersect(&area))
+            .collect()
+    }
+
     fn labels(&self) -> impl Iterator<Item = (usize, &Relation, Bounds)> + '_ {
         self.layout
             .elements()
@@ -273,7 +288,14 @@ impl Checked<'_> {
 
 fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let elements = checked.layout.elements();
-    let mut texts: Vec<(usize, &str, Bounds)> = checked.texts().collect();
+    let mut texts: Vec<(usize, &str, Bounds, Vec<Bounds>)> = checked
+        .texts()
+        .filter_map(|(index, content, _)| {
+            let glyphs = checked.ink(index);
+            let ink = glyphs.iter().copied().reduce(|a, b| a.union(&b))?;
+            Some((index, content, ink, glyphs))
+        })
+        .collect();
     texts.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
     let occluders: Vec<(usize, Bounds)> = elements
         .iter()
@@ -282,20 +304,26 @@ fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
         .filter_map(|(index, _)| Some((index, checked.visible(index)?)))
         .collect();
 
-    for (at, &(first, first_text, first_box)) in texts.iter().enumerate() {
-        for &(second, second_text, second_box) in &texts[at + 1..] {
-            if second_box.left() >= first_box.right() {
+    for (at, (first, first_text, first_ink, first_glyphs)) in texts.iter().enumerate() {
+        let (first, first_text) = (*first, *first_text);
+        for (second, second_text, second_ink, second_glyphs) in &texts[at + 1..] {
+            let (second, second_text) = (*second, *second_text);
+            if second_ink.left() >= first_ink.right() {
                 break;
             }
-            let Some(overlap) = first_box.intersect(&second_box) else {
-                continue;
-            };
-            let smaller = first_box.height.min(second_box.height);
-            if overlap.width <= TEXT_OVERLAP_WIDTH
-                || overlap.height <= TEXT_OVERLAP_HEIGHT * smaller
-            {
+            if first_ink.intersect(second_ink).is_none() {
                 continue;
             }
+            let Some(overlap) = first_glyphs
+                .iter()
+                .flat_map(|a| second_glyphs.iter().filter_map(|b| a.intersect(b)))
+                .filter(|touch| touch.width > INK_OVERLAP && touch.height > INK_OVERLAP)
+                .reduce(|a, b| a.union(&b))
+            else {
+                continue;
+            };
+            let first_box = elements[first].bounds;
+            let second_box = elements[second].bounds;
             let tolerance = SHADOW_OFFSET * first_box.height.max(second_box.height);
             if first_text == second_text
                 && (first_box.x - second_box.x).abs() <= tolerance
@@ -470,6 +498,15 @@ fn label_without_target(checked: &Checked, found: &mut Vec<Diagnostic>) {
     }
 }
 
+/// The texts of one zone and one named owner, one finding: a sign set letter by letter. A
+/// text without an owner is its own (`owner` is then `Err` of the text).
+struct InZone<'c> {
+    zone: usize,
+    owner: Result<usize, usize>,
+    texts: Vec<&'c str>,
+    bounds: Bounds,
+}
+
 fn text_in_zone(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let layout = checked.layout;
     let drawn = layout
@@ -485,23 +522,47 @@ fn text_in_zone(checked: &Checked, found: &mut Vec<Diagnostic>) {
         .map(|zone| (None, zone.name.clone(), zone.on(layout.canvas())));
     let zones: Vec<(Option<usize>, String, Bounds)> = drawn.chain(given).collect();
 
-    for (text, content, bounds) in checked.texts() {
-        let Some(core) = bounds.shrink(ZONE_SHRINK) else {
-            continue;
-        };
-        for (element, zone, zone_box) in &zones {
+    let mut in_zones: Vec<InZone> = Vec::new();
+    for (text, content, _) in checked.texts() {
+        let glyphs = checked.ink(text);
+        for (zone, (element, _, zone_box)) in zones.iter().enumerate() {
             if element.is_some_and(|element| layout.is_within(text, element)) {
                 continue;
             }
-            if let Some(overlap) = core.intersect(zone_box) {
-                found.push(Diagnostic::TextInZone {
-                    text: content.to_owned(),
-                    owner: checked.owner(text),
-                    zone: zone.clone(),
+            let Some(overlap) = glyphs
+                .iter()
+                .filter_map(|glyph| glyph.intersect(zone_box))
+                .filter(|part| part.width > INK_OVERLAP && part.height > INK_OVERLAP)
+                .reduce(|a, b| a.union(&b))
+            else {
+                continue;
+            };
+            let owner = layout.elements()[text].owner.ok_or(text);
+            match in_zones
+                .iter_mut()
+                .find(|found| found.zone == zone && found.owner == owner && owner.is_ok())
+            {
+                Some(found) => {
+                    found.texts.push(content);
+                    found.bounds = found.bounds.union(&overlap);
+                }
+                None => in_zones.push(InZone {
+                    zone,
+                    owner,
+                    texts: vec![content],
                     bounds: overlap,
-                });
+                }),
             }
         }
+    }
+    for in_zone in in_zones {
+        let letters = in_zone.texts.iter().all(|text| text.chars().count() == 1);
+        found.push(Diagnostic::TextInZone {
+            text: in_zone.texts.join(if letters { "" } else { " " }),
+            owner: in_zone.owner.ok().map(|owner| checked.name(owner)),
+            zone: zones[in_zone.zone].1.clone(),
+            bounds: in_zone.bounds,
+        });
     }
 }
 
@@ -877,6 +938,88 @@ mod tests {
             [("Top", "shorts top"), ("Under cam", "webcam")],
             "{found:?}"
         );
+    }
+
+    /// The advance of `text` at `size`: where the next letter starts.
+    fn advance(text: &str, size: f32) -> f32 {
+        if text.is_empty() {
+            return 0.;
+        }
+        let (options, fontdb) = dm_sans();
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="800" height="200"><text id="t" x="0" y="100" font-size="{size}">{text}</text></svg>"#
+        );
+        let tree = usvgr::Tree::from_str(&svg, &options, &fontdb).unwrap();
+        Layout::from_tree(&tree).get("t").unwrap().bounds.width
+    }
+
+    /// Railway's hand-painted board: every letter its own `<text>` at its advance, turned 5
+    /// degrees one way or the other.
+    fn painted_letters(word: &'static str, x: f32, baseline: f32) -> Svgr<'static> {
+        let size = 28.;
+        let letters: Vec<Svgr> = word
+            .char_indices()
+            .map(|(at, letter)| {
+                let left = advance(&word[..at], size);
+                let right = advance(&word[..at + letter.len_utf8()], size);
+                let mid = x + f32::midpoint(left, right);
+                let turn = if at % 2 == 0 { 5. } else { -5. };
+                let transform = format!("rotate({turn} {mid} {})", baseline - 9.);
+                svgr!(
+                    <text x={mid} y={baseline} text-anchor="middle" font-size={size} fill="#efe3c4" transform={transform}>{letter.to_string()}</text>
+                )
+            })
+            .collect();
+        svgr!(<g id="sign">{letters}</g>)
+    }
+
+    #[test]
+    fn texts_overlap_by_their_glyphs_not_their_line_boxes() {
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                // A chapter card: two lines of one title with tight leading.
+                <text x="100" y="200" font-size="80" fill="#fff">"CHAPTER"</text>
+                <text x="100" y="270" font-size="80" fill="#fff">"FOUR"</text>
+                {painted_letters("setup", 800., 200.)}
+                // Descenders on the caps of the next line.
+                <text x="100" y="500" font-size="80" fill="#fff">"gypsy"</text>
+                <text x="100" y="550" font-size="80" fill="#fff">"THAT"</text>
+            </svg>
+        ));
+        let pairs: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::TextOverText { a, b, .. } => Some((a.as_str(), b.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pairs, [("gypsy", "THAT")], "{found:?}");
+    }
+
+    #[test]
+    fn text_is_in_a_zone_by_its_glyphs_once_per_owner() {
+        let found = check_frame(
+            svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                    {painted_letters("setup", 1600., 300.)}
+                    // Its line box reaches into the zone, its letters stay below.
+                    <text x="1600" y="420" font-size="60" fill="#fff">"xo"</text>
+                </svg>
+            ),
+            &LayoutRules {
+                zones: vec![Zone::new("webcam", Bounds::new(1500., 0., 420., 380.))],
+            },
+        );
+        let zones: Vec<(&str, Option<&str>, &str)> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::TextInZone {
+                    text, owner, zone, ..
+                } => Some((text.as_str(), owner.as_deref(), zone.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(zones, [("setup", Some("sign"), "webcam")], "{found:?}");
     }
 
     #[test]

@@ -81,7 +81,9 @@ pub enum Diagnostic {
     /// A label is pinned to itself, to an element around or inside it, or through other
     /// labels back to itself. It is not drawn.
     PinCycle { label: String, target: String },
-    /// Two texts overlap (`inspect --layout`). `bounds` is the overlap.
+    /// The glyphs of two texts overlap (`inspect --layout`): their glyph boxes, not their line
+    /// boxes, so tight leading or letters set one by one are not an overlap. `bounds` is the
+    /// overlap.
     TextOverText {
         a: String,
         a_owner: Option<String>,
@@ -110,7 +112,8 @@ pub enum Diagnostic {
     /// A label made with `about` is drawn while its target is not on screen
     /// (`inspect --layout`).
     LabelWithoutTarget { label: String, target: String },
-    /// Text inside a keep-clear zone (`inspect --layout`).
+    /// The glyphs of a text inside a keep-clear zone (`inspect --layout`). The texts of one
+    /// named owner in one zone are one finding: `text` is their contents in paint order.
     TextInZone {
         text: String,
         owner: Option<String>,
@@ -135,7 +138,12 @@ impl Diagnostic {
             Diagnostic::LabelDrift { label, target, .. } => {
                 format!("label_drift:{label}:{target}")
             }
-            Diagnostic::TextInZone { text, zone, .. } => format!("text_in_zone:{zone}:{text}"),
+            Diagnostic::TextInZone {
+                text, owner, zone, ..
+            } => match owner {
+                Some(owner) => format!("text_in_zone:{zone}:in:{owner}"),
+                None => format!("text_in_zone:{zone}:text:{text}"),
+            },
             other => other.to_string(),
         }
     }
