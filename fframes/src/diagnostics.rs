@@ -104,7 +104,8 @@ pub enum Diagnostic {
         bounds: Bounds,
         element_bounds: Bounds,
     },
-    /// A label is further from its target than `limit` (`inspect --layout`).
+    /// A label is further from its target than `limit` (`inspect --layout`). `distance` is in
+    /// whole units, rounded before it is compared with `limit`.
     LabelDrift {
         label: String,
         target: String,
@@ -114,6 +115,9 @@ pub enum Diagnostic {
     /// A label made with `about` is drawn while its target is not on screen
     /// (`inspect --layout`).
     LabelWithoutTarget { label: String, target: String },
+    /// A label made with `about` names a target no element of the frame has as its `id`
+    /// (`inspect --layout`): a typo, or the target is not drawn at all.
+    AboutTargetMissing { label: String, target: String },
     /// The glyphs of a text inside a keep-clear zone (`inspect --layout`). The texts of one
     /// named owner in one zone are one finding: `text` is their contents in paint order.
     TextInZone {
@@ -158,6 +162,7 @@ impl Diagnostic {
                 | Diagnostic::LabelCovers { .. }
                 | Diagnostic::LabelDrift { .. }
                 | Diagnostic::LabelWithoutTarget { .. }
+                | Diagnostic::AboutTargetMissing { .. }
                 | Diagnostic::TextInZone { .. }
         )
     }
@@ -190,6 +195,7 @@ impl Diagnostic {
             | Diagnostic::LabelCovers { .. }
             | Diagnostic::LabelDrift { .. }
             | Diagnostic::LabelWithoutTarget { .. }
+            | Diagnostic::AboutTargetMissing { .. }
             | Diagnostic::TextInZone { .. }
             | Diagnostic::TextClipped { .. }
             | Diagnostic::EmptyFrame
@@ -301,11 +307,16 @@ impl std::fmt::Display for Diagnostic {
             } => write!(
                 f,
                 "label \"{label}\" is {distance:.0} units from its target \"{target}\" (more than \
-                 {limit:.0})"
+                 {limit})"
             ),
             Diagnostic::LabelWithoutTarget { label, target } => write!(
                 f,
                 "label \"{label}\" is drawn but its target \"{target}\" is not on screen"
+            ),
+            Diagnostic::AboutTargetMissing { label, target } => write!(
+                f,
+                "label \"{label}\" is about \"{target}\", but no element has id \"{target}\" in \
+                 this frame"
             ),
             Diagnostic::TextInZone {
                 text: content,

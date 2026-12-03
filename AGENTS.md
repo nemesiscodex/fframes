@@ -461,7 +461,7 @@ fframes::svgr!(<svg ...>
   id hides the label too, and `inspect` reports it.
 - `label(name, card).about(target)` leaves a hand-placed label where it is but tells
   `inspect --layout` what it labels; `keep_clear(name, picture)` marks a zone text must stay
-  out of (a webcam corner).
+  out of (a webcam corner), whatever its paint: an invisible rectangle is a zone too.
 - Draw a label's leader line inside the label: an `about` label is as far from its target as
   its nearest visible part, the leader included, and lines (stroke-only paths) never count as
   covering anything.

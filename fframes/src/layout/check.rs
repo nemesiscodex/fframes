@@ -10,7 +10,7 @@
 //! - what is painted counts, not group boxes: a label over the empty part of a sparse group
 //!   is not on it.
 use super::resolve::{self, place};
-use super::{Bounds, Element, ElementKind, Layout, MIN_OPACITY, Relation};
+use super::{Bounds, Element, ElementKind, Layout, LookupError, MIN_OPACITY, Relation};
 use crate::diagnostics::Diagnostic;
 
 /// A shape with a fill at least this opaque hides text painted under it.
@@ -142,6 +142,21 @@ pub(super) fn checked_boxes(layout: &Layout) -> Vec<Option<Bounds>> {
                 .reduce(|a, b| a.union(&b))
         })
         .collect()
+}
+
+/// The box of the keep-clear zone `index` left on the canvas and inside its clip paths,
+/// `None` when it is not a zone. Its paint does not matter: a webcam corner may be an
+/// invisible rectangle.
+pub(super) fn zone_box(layout: &Layout, index: usize) -> Option<Bounds> {
+    let element = &layout.elements()[index];
+    if element.kind != ElementKind::Zone {
+        return None;
+    }
+    let on_canvas = element.bounds.intersect(&layout.canvas())?;
+    match element.clip {
+        Some(clip) => on_canvas.intersect(&clip),
+        None => Some(on_canvas),
+    }
 }
 
 /// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
@@ -499,6 +514,7 @@ fn label_drift(checked: &Checked, found: &mut Vec<Diagnostic>) {
             }
             Relation::Free => continue,
         };
+        let distance = distance.round();
         if distance > limit {
             found.push(Diagnostic::LabelDrift {
                 label: checked.name(label),
@@ -515,15 +531,13 @@ fn label_without_target(checked: &Checked, found: &mut Vec<Diagnostic>) {
         let Relation::About { target, .. } = relation else {
             continue;
         };
-        let shown = checked
-            .layout
-            .find(target)
-            .is_ok_and(|index| resolve::is_shown(checked.layout, index));
-        if !shown {
-            found.push(Diagnostic::LabelWithoutTarget {
-                label: checked.name(label),
-                target: target.clone(),
-            });
+        let (label, target) = (checked.name(label), target.clone());
+        match checked.layout.find(&target) {
+            Err(LookupError::Missing) => {
+                found.push(Diagnostic::AboutTargetMissing { label, target });
+            }
+            Ok(index) if resolve::is_shown(checked.layout, index) => {}
+            _ => found.push(Diagnostic::LabelWithoutTarget { label, target }),
         }
     }
 }
@@ -539,12 +553,8 @@ struct InZone<'c> {
 
 fn text_in_zone(checked: &Checked, found: &mut Vec<Diagnostic>) {
     let layout = checked.layout;
-    let drawn = layout
-        .elements()
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| e.kind == ElementKind::Zone)
-        .filter_map(|(index, _)| Some((Some(index), checked.name(index), checked.visible(index)?)));
+    let drawn = (0..layout.elements().len())
+        .filter_map(|index| Some((Some(index), checked.name(index), zone_box(layout, index)?)));
     let given = checked
         .rules
         .zones
@@ -951,15 +961,39 @@ mod tests {
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().any(|d| matches!(d, Diagnostic::LabelDrift { label, target, distance, limit }
             if label == "command" && target == "rail" && (*distance - 470.).abs() < 1. && *limit == 96.)), "{found:?}");
-        for (label, target) in [("moonlit", "moon"), ("lost", "ghost")] {
-            assert!(
-                found.contains(&Diagnostic::LabelWithoutTarget {
-                    label: label.into(),
-                    target: target.into()
-                }),
-                "{found:?}"
-            );
-        }
+        assert!(
+            found.contains(&Diagnostic::LabelWithoutTarget {
+                label: "moonlit".into(),
+                target: "moon".into()
+            }),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn messages_say_what_is_wrong_in_the_units_of_their_limit() {
+        // pstack: "96 units ... (more than 96)". Railway: the webcam corner is an invisible
+        // rectangle.
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="rail" x="100" y="900" width="600" height="20" fill="#333" />
+                {label("just over", pill(100., 773.7, "over")).about("rail")}
+                {label("further", pill(400., 773.4, "further")).about("rail")}
+                {label("lost", pill(1500., 300., "lost")).about("ghost")}
+                {keep_clear("webcam", svgr!(<rect x="1500" y="600" width="420" height="300" fill="#000" opacity="0" />))}
+                <text x="1600" y="700" font-size="40" fill="#fff">"Under cam"</text>
+            </svg>
+        ));
+        let messages: Vec<String> = found.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages,
+            [
+                "label \"further\" is 97 units from its target \"rail\" (more than 96)",
+                "label \"lost\" is about \"ghost\", but no element has id \"ghost\" in this frame",
+                "text \"Under cam\" is in the keep-clear zone \"webcam\" (x=1603 y=671 w=202 h=29)",
+            ],
+            "{found:?}"
+        );
     }
 
     #[test]

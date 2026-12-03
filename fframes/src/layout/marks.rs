@@ -2,7 +2,7 @@
 //! one list of marks for a drawer to paint over the frame.
 use std::collections::HashMap;
 
-use super::check::checked_boxes;
+use super::check::{checked_boxes, zone_box};
 use super::{Bounds, ElementKind, Layout, LayoutRules, Relation, resolve};
 use crate::diagnostics::Diagnostic;
 
@@ -39,12 +39,16 @@ pub fn marks(layout: &Layout, rules: &LayoutRules, found: &[Diagnostic]) -> Vec<
     let visible = checked_boxes(layout);
     let mark = |kind, bounds, tag: Option<String>| Mark { kind, bounds, tag };
 
-    let drawn_zones = elements
+    let drawn_zones = (0..elements.len()).filter_map(|index| {
+        Some((
+            elements[index].name.as_deref()?.to_owned(),
+            zone_box(layout, index)?,
+        ))
+    });
+    let given_zones = rules
+        .zones
         .iter()
-        .zip(&visible)
-        .filter(|(e, _)| e.kind == ElementKind::Zone)
-        .filter_map(|(e, visible)| Some((e.name.as_deref()?.to_owned(), (*visible)?)));
-    let given_zones = rules.zones.iter().map(|z| (z.name.clone(), z.bounds));
+        .map(|z| (z.name.clone(), z.on(layout.canvas())));
     let mut marks: Vec<Mark> = drawn_zones
         .chain(given_zones)
         .map(|(name, bounds)| mark(MarkKind::Zone, bounds, Some(name)))
@@ -111,6 +115,10 @@ pub fn marks(layout: &Layout, rules: &LayoutRules, found: &[Diagnostic]) -> Vec<
             }
             Diagnostic::LabelWithoutTarget { label, target } => {
                 let note = format!("target \"{target}\" not on screen");
+                notes.entry(label).or_default().push(note);
+            }
+            Diagnostic::AboutTargetMissing { label, target } => {
+                let note = format!("no element has id \"{target}\"");
                 notes.entry(label).or_default().push(note);
             }
             _ => {}
@@ -195,6 +203,31 @@ mod tests {
                 <text x={x + 12.} y={y + 21.} font-size="18" fill="#fff">{text}</text>
             </g>
         )
+    }
+
+    #[test]
+    fn zones_are_drawn_where_they_are_checked() {
+        let frame = svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 960" width="1080" height="1920">
+                {crate::keep_clear("webcam", svgr!(<rect x="300" y="400" width="200" height="150" opacity="0" />))}
+            </svg>
+        );
+        let (options, fontdb) = dm_sans();
+        let tree = frame
+            .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
+            .unwrap();
+        let layout = Layout::from_tree(&tree);
+        let rules = LayoutRules {
+            zones: crate::layout::Zone::shorts(),
+        };
+        let drawn = marks(&layout, &rules, &[]);
+        let zones: Vec<(&str, Bounds)> = drawn
+            .iter()
+            .filter(|m| m.kind == MarkKind::Zone)
+            .map(|m| (m.tag.as_deref().unwrap(), m.bounds))
+            .collect();
+        assert_eq!(zones[0], ("webcam", Bounds::new(300., 400., 200., 150.)));
+        assert_eq!(zones[1], ("shorts top", Bounds::new(0., 0., 540., 110.)));
     }
 
     #[test]
