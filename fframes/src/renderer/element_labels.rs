@@ -17,7 +17,7 @@ const MAX_LABELS: usize = 400;
 #[derive(Debug, Clone, Serialize)]
 pub struct LabelledElement {
     pub id: String,
-    /// `path`, `group`, `image` or `text`.
+    /// `path`, `group`, `image`, `text`, `label` (its name) or `zone` (a keep-clear zone).
     pub kind: &'static str,
     pub x: f32,
     pub y: f32,
@@ -77,6 +77,8 @@ pub fn labelled_elements(tree: &usvgr::Tree) -> Vec<LabelledElement> {
                 ElementKind::Group => "group",
                 ElementKind::Image => "image",
                 ElementKind::Text { .. } => "text",
+                ElementKind::Label { .. } => "label",
+                ElementKind::Zone => "zone",
             };
             let bounds = element.bounds;
             Some(LabelledElement {

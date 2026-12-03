@@ -1,4 +1,6 @@
 // Static hashes only exist when the macro emits compile-time trees.
+#[cfg(test)]
+mod layout_spec;
 #[cfg(all(test, feature = "compile-time-svgtree"))]
 mod static_hash_spec;
 #[cfg(test)]

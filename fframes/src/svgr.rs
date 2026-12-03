@@ -12,9 +12,26 @@ pub struct Svgr<'a> {
 }
 
 impl<'a> Svgr<'a> {
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    /// Converts the frame for rendering. When it holds labels pinned with
+    /// [`crate::layout::Label::pin_to`], they are placed next to their targets, which takes a
+    /// second conversion.
     pub fn into_svg_tree(
-        self,
+        mut self,
+        opt: &usvgr::Options,
+        cache: &mut usvgr::Cache,
+        fontdb: &usvgr::fontdb::Database,
+    ) -> Result<usvgr::Tree> {
+        let tree = self.convert(opt, cache, fontdb)?;
+        let Some(plan) = crate::layout::place_pins(&tree) else {
+            return Ok(tree);
+        };
+        self.place(&plan);
+        self.convert(opt, cache, fontdb)
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn convert(
+        &self,
         opt: &usvgr::Options,
         cache: &mut usvgr::Cache,
         fontdb: &usvgr::fontdb::Database,
@@ -24,13 +41,23 @@ impl<'a> Svgr<'a> {
     }
 
     #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
-    pub fn into_svg_tree(
-        self,
+    pub(crate) fn convert(
+        &self,
         opt: &usvgr::Options,
         _cache: &mut usvgr::Cache,
         fontdb: &usvgr::fontdb::Database,
     ) -> Result<usvgr::Tree> {
         usvgr::Tree::from_str(&self.value, opt, fontdb).map_err(FFramesError::ParserError)
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn place(&mut self, plan: &crate::layout::Plan) {
+        plan.apply_nested(&mut self.svg_tree.nodes);
+    }
+
+    #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
+    pub(crate) fn place(&mut self, plan: &crate::layout::Plan) {
+        self.value = plan.apply_str(&self.value);
     }
 
     #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]

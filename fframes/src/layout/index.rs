@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 
+use std::ops::Range;
+
 use serde::Serialize;
 
-use super::Bounds;
+use super::role::{self, Role};
+use super::{Bounds, Relation};
 
 /// Every element of a converted frame in paint order, with exact boxes. Built by one walk
 /// over the tree.
@@ -18,12 +21,13 @@ pub struct Layout {
 
 #[derive(Debug, Clone)]
 pub struct Element {
-    /// The `id`. `None` for an element without one.
+    /// The `id`, or the name of a label or zone. `None` for an element without one.
     pub name: Option<Box<str>>,
     pub kind: ElementKind,
     /// The box after all transforms: the line box of the shaped text (the advance of its
     /// glyphs by the font's ascent and descent, not the ink), the stroke box of a shape,
-    /// the union of the children of a group. Clip paths and the canvas do not cut it.
+    /// the union of the children of a group without the labels in it (a label is not part
+    /// of what it is drawn in). Clip paths and the canvas do not cut it.
     pub bounds: Bounds,
     /// The painted part of [`Element::bounds`] that is left on the canvas, cut by the box of
     /// every clip path above it. An approximation: a round clip path cuts like its box.
@@ -38,6 +42,11 @@ pub struct Element {
     pub(crate) parent: Option<usize>,
     /// Descendants are `index + 1..subtree_end`.
     pub(crate) subtree_end: usize,
+    pub(crate) abs_transform: usvgr::Transform,
+    /// The element's own `transform` (groups only, identity for the rest).
+    pub(crate) transform: usvgr::Transform,
+    /// The `id` of a label's or zone's wrapper as written.
+    pub(crate) role_id: Option<Box<str>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -52,6 +61,13 @@ pub enum ElementKind {
     },
     Image,
     Group,
+    /// A group made by [`super::label`]: its children are the label's body.
+    Label {
+        #[serde(flatten)]
+        relation: Relation,
+    },
+    /// A group made by [`super::keep_clear`].
+    Zone,
 }
 
 /// Why [`Layout::get`] found no single element.
@@ -128,6 +144,20 @@ impl Layout {
             Some(all) => Err(LookupError::Ambiguous { count: all.len() }),
         }
     }
+
+    pub(crate) fn descendants(&self, index: usize) -> Range<usize> {
+        index + 1..self.elements[index].subtree_end
+    }
+
+    /// `index` is `ancestor` or one of its descendants.
+    pub(crate) fn is_within(&self, index: usize, ancestor: usize) -> bool {
+        index == ancestor || self.descendants(ancestor).contains(&index)
+    }
+
+    /// The groups above `index`, nearest first.
+    pub(crate) fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.elements[index].parent, |&i| self.elements[i].parent)
+    }
 }
 
 /// What a node takes over from the groups above it.
@@ -173,10 +203,30 @@ impl Walk<'_> {
 
     fn node(&mut self, node: &usvgr::Node, inherited: &Inherited) {
         let index = self.elements.len();
-        let name = (!node.id().is_empty()).then(|| Box::from(node.id()));
+        let id = node.id();
+        let mut name = (!id.is_empty()).then(|| Box::from(id));
+        let mut role_id = None;
         let abs_transform = node.abs_transform();
         let (kind, own_opacity, visible, bounds) = match node {
-            usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
+            usvgr::Node::Group(group) => {
+                let kind = match role::decode(id) {
+                    Some(Role::Label {
+                        name: label,
+                        relation,
+                    }) => {
+                        name = Some(label.into());
+                        role_id = Some(id.into());
+                        ElementKind::Label { relation }
+                    }
+                    Some(Role::Zone { name: zone }) => {
+                        name = Some(zone.into());
+                        role_id = Some(id.into());
+                        ElementKind::Zone
+                    }
+                    None => ElementKind::Group,
+                };
+                (kind, group.opacity().get(), true, None)
+            }
             usvgr::Node::Path(path) => leaf_path(path),
             usvgr::Node::FastShape(shape) => leaf_path(shape.path()),
             usvgr::Node::Image(image) => (
@@ -216,6 +266,9 @@ impl Walk<'_> {
             visible_bounds: None,
             opacity,
             subtree_end: index + 1,
+            abs_transform,
+            transform: usvgr::Transform::identity(),
+            role_id,
         });
         (self.visit)(index, node);
 
@@ -261,16 +314,20 @@ impl Walk<'_> {
         let mut child = index + 1;
         while child < end {
             let element = &self.elements[child];
+            child = element.subtree_end;
+            if matches!(element.kind, ElementKind::Label { .. }) {
+                continue;
+            }
             if has_geometry(&element.bounds) {
                 bounds = Some(bounds.map_or(element.bounds, |b| b.union(&element.bounds)));
             }
             if let Some(v) = element.visible_bounds {
                 visible = Some(visible.map_or(v, |b| b.union(&v)));
             }
-            child = element.subtree_end;
         }
         let element = &mut self.elements[index];
         element.subtree_end = end;
+        element.transform = group.transform();
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);

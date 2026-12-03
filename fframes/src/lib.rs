@@ -143,6 +143,7 @@ pub mod diagnostics;
 pub mod error;
 pub mod layout;
 pub mod log;
+pub use layout::{Edge, keep_clear, label};
 
 #[cfg(test)]
 mod tests;
