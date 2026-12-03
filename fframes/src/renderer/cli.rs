@@ -246,8 +246,8 @@ pub struct InspectArgs {
     #[arg(long)]
     pub layout: bool,
     /// A keep-clear zone for --layout, repeatable: `shorts` (the `YouTube` Shorts and X
-    /// interface, checked on every 1080x1920 video) or `x,y,width,height[:name]` in the
-    /// units of the `viewBox`.
+    /// interface over the whole picture, checked on every 1080x1920 video whatever its
+    /// `viewBox`) or `x,y,width,height[:name]` in the units of the `viewBox`, not pixels.
     #[arg(long, value_parser = parse_zone, requires = "layout")]
     pub zone: Vec<ZoneArg>,
 }
@@ -265,15 +265,15 @@ fn parse_zone(value: &str) -> Result<ZoneArg, String> {
     }
     let (rect, name) = value.split_once(':').unwrap_or((value, value));
     let region = parse_region(rect)?;
-    Ok(ZoneArg::Rect(Zone {
-        name: name.to_owned(),
-        bounds: Bounds::new(
+    Ok(ZoneArg::Rect(Zone::new(
+        name,
+        Bounds::new(
             region.x as f32,
             region.y as f32,
             region.width as f32,
             region.height as f32,
         ),
-    }))
+    )))
 }
 
 /// The zones of `--zone`; Shorts on a 1080x1920 video also without it.
@@ -2003,12 +2003,7 @@ mod tests {
             panic!("inspect expected");
         };
         assert!(args.layout);
-        let zone = |name: &str, x, y, w, h| {
-            ZoneArg::Rect(Zone {
-                name: name.into(),
-                bounds: Bounds::new(x, y, w, h),
-            })
-        };
+        let zone = |name: &str, x, y, w, h| ZoneArg::Rect(Zone::new(name, Bounds::new(x, y, w, h)));
         assert_eq!(
             args.zone,
             [

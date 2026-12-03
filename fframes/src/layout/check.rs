@@ -40,14 +40,34 @@ pub struct LayoutRules {
     pub zones: Vec<Zone>,
 }
 
-/// A rectangle text has to stay out of, in `viewBox` units.
+/// A rectangle text has to stay out of.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Zone {
     pub name: String,
     pub bounds: Bounds,
+    pub units: ZoneUnits,
+}
+
+/// What the [`Zone::bounds`] are measured in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ZoneUnits {
+    /// The units of the root `viewBox`, the ones the markup is written in.
+    ViewBox,
+    /// Pixels of a `width` x `height` picture stretched over the canvas: an app's interface
+    /// drawn over the whole video, whatever its `viewBox`.
+    Picture { width: f32, height: f32 },
 }
 
 impl Zone {
+    /// A zone in `viewBox` units.
+    pub fn new(name: impl Into<String>, bounds: Bounds) -> Self {
+        Self {
+            name: name.into(),
+            bounds,
+            units: ZoneUnits::ViewBox,
+        }
+    }
+
     /// The interface `YouTube` Shorts and X draw over a 1080x1920 video: the top bar, the
     /// caption and the buttons on the right.
     pub fn shorts() -> Vec<Zone> {
@@ -60,8 +80,28 @@ impl Zone {
         .map(|(name, bounds)| Zone {
             name: name.to_owned(),
             bounds,
+            units: ZoneUnits::Picture {
+                width: 1080.,
+                height: 1920.,
+            },
         })
         .collect()
+    }
+
+    /// The zone in the `viewBox` units of a frame whose canvas is `canvas`.
+    pub fn on(&self, canvas: Bounds) -> Bounds {
+        match self.units {
+            ZoneUnits::ViewBox => self.bounds,
+            ZoneUnits::Picture { width, height } => {
+                let (sx, sy) = (canvas.width / width, canvas.height / height);
+                Bounds::new(
+                    canvas.x + self.bounds.x * sx,
+                    canvas.y + self.bounds.y * sy,
+                    self.bounds.width * sx,
+                    self.bounds.height * sy,
+                )
+            }
+        }
     }
 }
 
@@ -419,7 +459,7 @@ fn text_in_zone(checked: &Checked, found: &mut Vec<Diagnostic>) {
         .rules
         .zones
         .iter()
-        .map(|zone| (None, zone.name.clone(), zone.bounds));
+        .map(|zone| (None, zone.name.clone(), zone.on(layout.canvas())));
     let zones: Vec<(Option<usize>, String, Bounds)> = drawn.chain(given).collect();
 
     for (text, content, bounds) in checked.texts() {
@@ -623,6 +663,36 @@ mod tests {
         assert!(
             matches!(&found[..], [Diagnostic::LabelCovers { label, element, covered, .. }]
                 if label == "tags" && element == "under" && (*covered - 1.).abs() < 1e-3),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn shorts_zones_cover_the_same_part_of_any_view_box() {
+        // Half the units of the 1080x1920 picture: the top bar ends at y 110, the caption
+        // starts at y 672.5.
+        let found = check_frame(
+            svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 960" width="1080" height="1920">
+                    <text x="20" y="60" font-size="30" fill="#000">"Top"</text>
+                    <text x="20" y="180" font-size="30" fill="#000">"Below the bar"</text>
+                    <text x="20" y="800" font-size="30" fill="#000">"Caption"</text>
+                </svg>
+            ),
+            &LayoutRules {
+                zones: Zone::shorts(),
+            },
+        );
+        let zones: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::TextInZone { text, zone, .. } => Some((text.as_str(), zone.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            zones,
+            [("Top", "shorts top"), ("Caption", "shorts bottom")],
             "{found:?}"
         );
     }
