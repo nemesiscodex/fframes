@@ -477,6 +477,9 @@ fframes::svgr!(<svg ...>
 - `inspect --layout` reports facts, not verdicts: `label "note" covers 100% of "clock"`. Read
   each one and decide whether that part may be covered at that time; move or pin the label
   when it may not.
+- `frame 2.8s --layout` draws those facts over the PNG: label boxes green with no fact and red
+  when one names them, targets blue and dashed with a line from their label, overlaps filled
+  red, `--zone` rectangles amber, a legend at the bottom.
 
 ### 6. Scenes (optional)
 
@@ -845,6 +848,7 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
 | `inspect --layout [--zone x,y,w,h[:name]]` | also reports layout facts from the exact boxes, as warnings naming the ids: text over text (by glyph), a label over a named element that is not its target (share of the element's painted area, from 2%), `about` labels further than `within` from their target or without it on screen, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
+| `frame TIMES --layout [--zone ...]` | the frames with the facts of `inspect --layout` drawn over them: labels green (no fact) or red (named in one), targets blue, overlaps red, zones amber; lists the same facts |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 

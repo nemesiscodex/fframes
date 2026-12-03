@@ -14,12 +14,14 @@
 //! without it, and in the web editor, labels are drawn where they were authored.
 mod check;
 mod index;
+mod marks;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 mod resolve;
 mod role;
 
 pub use check::*;
 pub use index::*;
+pub use marks::*;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 pub(crate) use resolve::{number_pins, place_pins};
 
