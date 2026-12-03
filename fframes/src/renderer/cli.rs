@@ -1285,7 +1285,8 @@ struct Finding {
     severity: Severity,
     #[serde(skip)]
     key: String,
-    /// The message as seen in the first frame.
+    /// The message as seen in the first frame; for an episode of a layout finding, in its
+    /// worst frame.
     message: String,
     first_frame: usize,
     last_frame: usize,
@@ -1294,6 +1295,83 @@ struct Finding {
     /// Number of checked frames it was found in.
     frames: usize,
     scenes: Vec<String>,
+    /// An episode of a layout finding, see [`Findings`].
+    #[serde(skip)]
+    episode: bool,
+    /// [`Diagnostic::amount`] in the frame of `message`.
+    #[serde(skip)]
+    worst: Option<f32>,
+}
+
+/// The findings of `inspect`: the reports of the checked frames, in frame order, grouped by
+/// [`Diagnostic::group_key`]. With `--layout`, a layout finding that is gone in a checked
+/// frame and comes back is a new episode: a finding of its own, with its own time range,
+/// scenes and worst frame.
+struct Findings {
+    list: Vec<Finding>,
+    layout: bool,
+    /// The frame checked before the one being added.
+    previous: Option<usize>,
+}
+
+impl Findings {
+    fn new(layout: bool) -> Self {
+        Self {
+            list: Vec::new(),
+            layout,
+            previous: None,
+        }
+    }
+
+    fn add(&mut self, report: FrameReport) {
+        let frame = report.frame;
+        let previous = self.previous.replace(frame);
+        for diagnostic in report.diagnostics {
+            let episode = self.layout && diagnostic.diagnostic.is_layout();
+            let amount = diagnostic.diagnostic.amount();
+            let open = self.list.iter_mut().rev().find(|f| {
+                f.key == diagnostic.key
+                    && (!episode || f.last_frame == frame || Some(f.last_frame) == previous)
+            });
+            match open {
+                Some(finding) => {
+                    finding.last_frame = frame;
+                    finding.last_seconds = report.seconds;
+                    finding.frames += 1;
+                    for scene in &report.scenes {
+                        if !finding.scenes.contains(scene) {
+                            finding.scenes.push(scene.clone());
+                        }
+                    }
+                    if episode && amount > finding.worst {
+                        finding.message = diagnostic.message;
+                        finding.worst = amount;
+                    }
+                }
+                None => self.list.push(Finding {
+                    severity: diagnostic.severity,
+                    key: diagnostic.key,
+                    message: diagnostic.message,
+                    first_frame: frame,
+                    last_frame: frame,
+                    first_seconds: report.seconds,
+                    last_seconds: report.seconds,
+                    frames: 1,
+                    scenes: report.scenes.clone(),
+                    episode,
+                    worst: amount,
+                }),
+            }
+        }
+    }
+
+    /// The findings, informational ones only with `info`.
+    fn finish(self, info: bool) -> Vec<Finding> {
+        self.list
+            .into_iter()
+            .filter(|f| info || f.severity > Severity::Info)
+            .collect()
+    }
 }
 
 #[derive(Serialize)]
@@ -1425,6 +1503,8 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
                 last_seconds,
                 frames: frames.len(),
                 scenes,
+                episode: false,
+                worst: None,
             }
         })
         .collect())
@@ -1461,38 +1541,10 @@ fn inspect<'a, 'm: 'a, V: Video>(
     frames.sort_unstable();
     frames.dedup();
 
-    let mut findings: Vec<Finding> = Vec::new();
+    let mut grouped = Findings::new(args.layout);
     let rules = args.layout.then(|| layout_rules::<V>(&args.zone));
     let mut collect = |report: FrameReport| {
-        let frame = report.frame;
-        for diagnostic in report.diagnostics {
-            if diagnostic.severity == Severity::Info && !args.info {
-                continue;
-            }
-            match findings.iter_mut().find(|f| f.key == diagnostic.key) {
-                Some(finding) => {
-                    finding.last_frame = frame;
-                    finding.last_seconds = report.seconds;
-                    finding.frames += 1;
-                    for scene in &report.scenes {
-                        if !finding.scenes.contains(scene) {
-                            finding.scenes.push(scene.clone());
-                        }
-                    }
-                }
-                None => findings.push(Finding {
-                    severity: diagnostic.severity,
-                    key: diagnostic.key,
-                    message: diagnostic.message,
-                    first_frame: frame,
-                    last_frame: frame,
-                    first_seconds: report.seconds,
-                    last_seconds: report.seconds,
-                    frames: 1,
-                    scenes: report.scenes.clone(),
-                }),
-            }
-        }
+        grouped.add(report);
         Ok(())
     };
     match &rules {
@@ -1500,6 +1552,7 @@ fn inspect<'a, 'm: 'a, V: Video>(
         None => previewer.inspect_each(&frames, &mut collect),
     }
     .map_err(err)?;
+    let mut findings = grouped.finish(args.info);
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -2012,6 +2065,99 @@ mod tests {
             cli.command,
             Some(Command::Inspect(InspectArgs { pops: true, layout: false, ref zone, .. })) if zone.is_empty()
         ));
+    }
+
+    /// A frame checked every 0.25 s.
+    fn checked_frame(frame: usize, scene: &str, found: Vec<Diagnostic>) -> FrameReport {
+        FrameReport {
+            frame,
+            seconds: frame as f32 / 4.,
+            scenes: vec![scene.to_owned()],
+            diagnostics: found.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    fn pill_over_window(covered: f32) -> Diagnostic {
+        Diagnostic::LabelCovers {
+            label: "Matt".into(),
+            element: "window".into(),
+            covered,
+            label_on_top: true,
+            bounds: Bounds::new(0., 0., 10., 10.),
+            element_bounds: Bounds::new(0., 0., 10., 10.),
+        }
+    }
+
+    fn clipped() -> Diagnostic {
+        Diagnostic::TextClipped {
+            text: "Matt".into(),
+            bbox: [0., 0., 10., 10.],
+            owner: None,
+        }
+    }
+
+    /// The pstack film: the Matt pill over the window in Open, away for a second, over it
+    /// again in Decisions; its text cut by the edge in both.
+    fn pill_comes_back(layout: bool) -> Vec<Finding> {
+        let mut findings = Findings::new(layout);
+        for frame in 0..12 {
+            let (scene, found) = match frame {
+                0..=3 => (
+                    "Open",
+                    vec![pill_over_window(0.3 + frame as f32 / 10.), clipped()],
+                ),
+                4..=7 => ("Matt", vec![clipped()]),
+                _ => ("Decisions", vec![pill_over_window(0.9), clipped()]),
+            };
+            findings.add(checked_frame(frame, scene, found));
+        }
+        findings.finish(false)
+    }
+
+    #[test]
+    fn layout_findings_split_into_episodes() {
+        let found = pill_comes_back(true);
+        let episodes: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames, f.scenes.clone()))
+            .collect();
+        assert_eq!(
+            episodes,
+            [
+                (0, 3, 4, vec!["Open".to_owned()]),
+                (8, 11, 4, vec!["Decisions".to_owned()])
+            ]
+        );
+        let worst: Vec<&str> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| f.message.as_str())
+            .collect();
+        assert!(worst[0].contains("covers 60%"), "{worst:?}");
+        assert!(worst[1].contains("covers 90%"), "{worst:?}");
+        let clipped: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("text_clipped"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames))
+            .collect();
+        assert_eq!(clipped, [(0, 11, 12)], "only layout findings split");
+    }
+
+    #[test]
+    fn without_layout_a_finding_spans_every_frame_it_is_in() {
+        let found = pill_comes_back(false);
+        let covers: Vec<_> = found
+            .iter()
+            .filter(|f| f.key.starts_with("label_covers"))
+            .map(|f| (f.first_frame, f.last_frame, f.frames, f.scenes.len()))
+            .collect();
+        assert_eq!(covers, [(0, 11, 8, 2)]);
+        assert!(
+            found[0].message.contains("covers 30%"),
+            "{}",
+            found[0].message
+        );
     }
 
     #[test]

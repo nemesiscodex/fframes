@@ -150,6 +150,31 @@ impl Diagnostic {
         }
     }
 
+    /// Found by the checks of `inspect --layout`, not by every `inspect`.
+    pub fn is_layout(&self) -> bool {
+        matches!(
+            self,
+            Diagnostic::TextOverText { .. }
+                | Diagnostic::LabelCovers { .. }
+                | Diagnostic::LabelDrift { .. }
+                | Diagnostic::LabelWithoutTarget { .. }
+                | Diagnostic::TextInZone { .. }
+        )
+    }
+
+    /// How bad a layout finding is in its frame, larger is worse: the covered share, the
+    /// distance, the area of the overlap. `None` for the rest.
+    pub fn amount(&self) -> Option<f32> {
+        match self {
+            Diagnostic::LabelCovers { covered, .. } => Some(*covered),
+            Diagnostic::LabelDrift { distance, .. } => Some(*distance),
+            Diagnostic::TextOverText { bounds, .. } | Diagnostic::TextInZone { bounds, .. } => {
+                Some(bounds.area())
+            }
+            _ => None,
+        }
+    }
+
     pub fn severity(&self) -> Severity {
         match self {
             Diagnostic::Panic { .. }
