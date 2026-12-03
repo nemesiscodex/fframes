@@ -240,10 +240,16 @@ impl Walk<'_> {
                 Bounds::from_rect(image.abs_bounding_box()),
             ),
             usvgr::Node::Text(text) => {
-                let spans = text.chunks().iter().flat_map(usvgr::TextChunk::spans);
-                let opacity = spans
+                let shown = || {
+                    text.chunks()
+                        .iter()
+                        .flat_map(usvgr::TextChunk::spans)
+                        .filter(|span| span.visibility() == usvgr::Visibility::Visible)
+                };
+                let opacity = shown()
                     .map(|span| paint_opacity(span.fill(), span.stroke()))
                     .fold(0., f32::max);
+                let visible = shown().next().is_some();
                 let content = text
                     .chunks()
                     .iter()
@@ -253,7 +259,7 @@ impl Walk<'_> {
                 (
                     ElementKind::Text { content },
                     opacity,
-                    true,
+                    visible,
                     Bounds::from_rect(text.abs_bounding_box()),
                 )
             }
@@ -427,6 +433,20 @@ mod tests {
         let unpainted = layout.elements().last().unwrap();
         assert_eq!(unpainted.visible_bounds, None);
         assert_eq!(layout.get("nobody").unwrap_err(), LookupError::Missing);
+    }
+
+    #[test]
+    fn hidden_text_is_not_visible() {
+        let layout = layout(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="200">
+                <text id="hidden" x="10" y="50" font-size="20" visibility="hidden">hidden</text>
+                <text id="spans" x="10" y="100" font-size="20"><tspan visibility="hidden">a</tspan><tspan visibility="hidden">b</tspan></text>
+                <text id="half" x="10" y="150" font-size="20"><tspan visibility="hidden">a</tspan><tspan>b</tspan></text>
+            </svg>"#,
+        );
+        assert_eq!(layout.get("hidden").unwrap().visible_bounds, None);
+        assert_eq!(layout.get("spans").unwrap().visible_bounds, None);
+        assert!(layout.get("half").unwrap().visible_bounds.is_some());
     }
 
     #[test]

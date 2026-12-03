@@ -484,6 +484,27 @@ mod tests {
     }
 
     #[test]
+    fn a_label_pinned_to_hidden_text_is_not_drawn() {
+        let frame = |visibility: &str| {
+            let (options, fontdb) = crate::layout::tests::dm_sans();
+            let tree = svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                    <text id="line" x="320" y="240" font-size="40" visibility={visibility}>"line"</text>
+                    {label("pill", pill()).pin_to("line", Edge::Top, 10.)}
+                </svg>
+            )
+            .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
+            .unwrap();
+            Layout::from_tree(&tree)
+        };
+        assert!(frame("visible").get("pill").is_ok());
+        assert_eq!(
+            frame("hidden").get("pill").unwrap_err(),
+            LookupError::Missing
+        );
+    }
+
+    #[test]
     fn labels_that_cannot_be_placed_are_not_drawn() {
         let (layout, found) = resolve(svgr!(
             <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
