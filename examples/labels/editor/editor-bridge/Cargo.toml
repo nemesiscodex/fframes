@@ -1,0 +1,21 @@
+[package]
+name = "labels-bridge-example"
+version = "1.4.2"
+authors = ["Dmitriy Kovalenko <dmtr.kovalenko@outlook.com>"]
+edition = "2024"
+
+[package.metadata.wasm-pack.profile.profiling]
+wasm-opt = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "./lib.rs"
+name = "labels_bridge_example"
+
+[dependencies]
+wasm-bindgen = "0.2.100"
+fframes-editor-controller = { path = "../../../../fframes-editor-controller" }
+labels-example = { path = "../../", default-features = false }
+
+[lints]
+workspace = true

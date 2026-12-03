@@ -1978,6 +1978,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "labels-bridge-example"
+version = "1.4.2"
+dependencies = [
+ "fframes-editor-controller",
+ "labels-example",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "labels-example"
+version = "1.4.2"
+dependencies = [
+ "fframes",
+ "fframes-dylib",
+ "fframes_native_player",
+ "fframes_skia_renderer",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

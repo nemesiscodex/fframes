@@ -435,6 +435,35 @@ Use the same `FontQuery` values in the `<text>` attributes (`font-family`, `font
 `font-weight`) so what is measured is what is drawn. `font-weight` is a number from 1 to
 1000, written or as `{expr}`, or `normal`/`bold`; a number outside that range is ignored.
 
+### 5b. Labels
+
+Pin a label to the element it names instead of typing its screen position. It follows the
+element through transforms and camera moves (see `examples/labels`):
+
+```rust
+use fframes::{Edge, label};
+
+// Any element with an `id` is a target. Author the label anywhere, at 0,0 is fine.
+fframes::svgr!(<svg ...>
+    <g transform={camera}><g id="chef">{chef}</g></g>
+    {label("pstack", pill).pin_to("chef", Edge::Top, 24.).along(0.35).offset(0., rise)}
+</svg>)
+```
+
+- `pin_to(target, edge, gap)` puts the label's box (text measured from its font) `gap` units
+  outside `edge` (`Top`, `Bottom`, `Left`, `Right`, `Center`) of the target's box, centred;
+  `.along(0..1)` slides it along the edge, `.offset(dx, dy)` moves it after placing.
+- A label at the root keeps its size while the camera zooms; one inside the camera layer
+  scales with it, the gap stays in screen units either way.
+- If the target is not on screen or below 0.2 opacity the label is not drawn. A missing or
+  duplicated target id hides it too, and `inspect` reports it.
+- `label(name, card).about(target)` leaves a hand-placed label where it is but tells
+  `inspect --layout` what it labels; `keep_clear(name, picture)` marks a zone text must stay
+  out of (a webcam corner).
+- Frames with pinned labels convert twice (measure, then place). The web editor draws
+  labels where they were authored.
+- `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
+
 ### 6. Scenes (optional)
 
 Split a long video into `Scene` implementations and let the framework place them on the timeline.
@@ -801,6 +830,7 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `svg TIME` | the frame as SVG after conversion |
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
+| `inspect --layout [--zone shorts \| x,y,w,h[:name]]` | also checks the exact boxes: text over text, a label covering a named element it does not belong to, labels away from their target, text in keep-clear zones (`--zone`, `keep_clear(..)`, the Shorts interface on 1080x1920); findings name the ids |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
@@ -879,6 +909,7 @@ Look at the video without playing it (`R` = `cargo run --release -p my-video --`
 ```bash
 $R timeline                         # the structure is what you intended
 $R inspect                          # no errors or warnings in any frame
+$R inspect --layout                 # nothing covers what it should not, labels on target
 $R strip -n 12                      # overall flow; `strip Intro -n 8` for one scene
 $R frame Intro@end,Outro@50%        # full size details, check text stays inside its boxes
 $R audio analyze --waveform w.png   # levels, silence, cue positions
