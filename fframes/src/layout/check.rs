@@ -1,0 +1,644 @@
+//! `inspect --layout`: collisions found from the exact boxes of a frame.
+//!
+//! Every rule shares three choices that keep the findings precise enough to act on:
+//!
+//! - an element takes part only at an opacity of at least 0.2 and with a visible box; masked
+//!   content does not take part, its painted area cannot be told from boxes,
+//! - text is never compared with an unnamed shape, so a card's backing never collides with
+//!   the card's own text,
+//! - what is painted counts, not group boxes: a label over the empty part of a sparse group
+//!   is not on it.
+use super::resolve::{self, place};
+use super::{Bounds, ElementKind, Layout, Relation};
+use crate::diagnostics::Diagnostic;
+
+/// Below this opacity an element is not checked (a fading ghost, a shadow layer).
+const MIN_OPACITY: f32 = 0.2;
+/// A shape at least this opaque hides text painted under it.
+const OPAQUE: f32 = 0.9;
+/// Texts overlap when the overlap is wider than this...
+const TEXT_OVERLAP_WIDTH: f32 = 2.;
+/// ...and taller than this share of the smaller text's line box. Line boxes of one paragraph
+/// with tight leading overlap a little.
+const TEXT_OVERLAP_HEIGHT: f32 = 0.25;
+/// Two texts with equal content this close (as a share of their height) are a shadow or an
+/// outline copy.
+const SHADOW_OFFSET: f32 = 0.15;
+/// A label covers an element when it is over this share of the element's painted area...
+const COVERED: f32 = 0.25;
+/// ...and the element paints at least this area.
+const MIN_COVERED_AREA: f32 = 16.;
+/// A pinned label further than this from where its pin puts it has drifted.
+const PIN_TOLERANCE: f32 = 2.;
+/// Text boxes are shrunk by this before they are tested against zones (overlaps.py's
+/// `SHRINK`): a line box grazing a zone's edge is not text inside it.
+const ZONE_SHRINK: f32 = 3.;
+
+/// What `inspect --layout` checks against besides the frame.
+#[derive(Debug, Clone, Default)]
+pub struct LayoutRules {
+    pub zones: Vec<Zone>,
+}
+
+/// A rectangle text has to stay out of, in `viewBox` units.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Zone {
+    pub name: String,
+    pub bounds: Bounds,
+}
+
+impl Zone {
+    /// The interface `YouTube` Shorts and X draw over a 1080x1920 video: the top bar, the
+    /// caption and the buttons on the right.
+    pub fn shorts() -> Vec<Zone> {
+        [
+            ("shorts top", Bounds::new(0., 0., 1080., 220.)),
+            ("shorts bottom", Bounds::new(0., 1345., 1080., 575.)),
+            ("shorts buttons", Bounds::new(940., 900., 140., 1020.)),
+        ]
+        .into_iter()
+        .map(|(name, bounds)| Zone {
+            name: name.to_owned(),
+            bounds,
+        })
+        .collect()
+    }
+}
+
+type Rule = fn(&Checked, &mut Vec<Diagnostic>);
+
+const RULES: [Rule; 5] = [
+    text_over_text,
+    label_covers,
+    label_drift,
+    label_without_target,
+    text_in_zone,
+];
+
+/// Layout problems of one frame, see the module documentation.
+pub fn check(layout: &Layout, rules: &LayoutRules) -> Vec<Diagnostic> {
+    let checked = Checked {
+        layout,
+        rules,
+        takes_part: layout
+            .elements()
+            .iter()
+            .map(|e| e.opacity >= MIN_OPACITY && e.visible_bounds.is_some() && !e.masked)
+            .collect(),
+    };
+    let mut found = Vec::new();
+    for rule in RULES {
+        rule(&checked, &mut found);
+    }
+    found
+}
+
+/// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
+pub(crate) fn name_text_owners(layout: &Layout, diagnostics: &mut [Diagnostic]) {
+    let elements = layout.elements();
+    for diagnostic in diagnostics {
+        let (Diagnostic::TextClipped { bbox, owner, .. }
+        | Diagnostic::TextOffCanvas { bbox, owner, .. }) = diagnostic
+        else {
+            continue;
+        };
+        *owner = elements
+            .iter()
+            .find(|e| matches!(e.kind, ElementKind::Text { .. }) && e.bounds.to_array() == *bbox)
+            .and_then(|text| text.owner)
+            .and_then(|owner| elements[owner].name.as_deref())
+            .map(str::to_owned);
+    }
+}
+
+struct Checked<'l> {
+    layout: &'l Layout,
+    rules: &'l LayoutRules,
+    takes_part: Vec<bool>,
+}
+
+impl Checked<'_> {
+    fn name(&self, index: usize) -> String {
+        self.layout.elements()[index]
+            .name
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned()
+    }
+
+    fn owner(&self, index: usize) -> Option<String> {
+        let owner = self.layout.elements()[index].owner?;
+        Some(self.name(owner))
+    }
+
+    fn visible(&self, index: usize) -> Option<Bounds> {
+        if self.takes_part[index] {
+            self.layout.elements()[index].visible_bounds
+        } else {
+            None
+        }
+    }
+
+    fn texts(&self) -> impl Iterator<Item = (usize, &str, Bounds)> + '_ {
+        self.layout
+            .elements()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, element)| match &element.kind {
+                ElementKind::Text { content } => {
+                    Some((index, content.as_str(), self.visible(index)?))
+                }
+                _ => None,
+            })
+    }
+
+    fn labels(&self) -> impl Iterator<Item = (usize, &Relation, Bounds)> + '_ {
+        self.layout
+            .elements()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, element)| match &element.kind {
+                ElementKind::Label { relation } => Some((index, relation, self.visible(index)?)),
+                _ => None,
+            })
+    }
+
+    /// The painted leaves of `root` that take part, without the labels drawn inside it.
+    fn leaves(&self, root: usize) -> Vec<Bounds> {
+        let elements = self.layout.elements();
+        let mut leaves = Vec::new();
+        let mut index = root;
+        let end = elements[root].subtree_end;
+        while index < end {
+            let element = &elements[index];
+            if index != root && matches!(element.kind, ElementKind::Label { .. }) {
+                index = element.subtree_end;
+                continue;
+            }
+            if element.is_painted()
+                && let Some(visible) = self.visible(index)
+            {
+                leaves.push(visible);
+            }
+            index += 1;
+        }
+        leaves
+    }
+
+    /// The share of the painted area of `leaves` under `body`, `None` below the minimum area.
+    fn covered(leaves: &[Bounds], body: &Bounds) -> Option<f32> {
+        let total: f32 = leaves.iter().map(Bounds::area).sum();
+        let under: f32 = leaves
+            .iter()
+            .filter_map(|leaf| leaf.intersect(body))
+            .map(|part| part.area())
+            .sum();
+        (total >= MIN_COVERED_AREA).then_some(under / total)
+    }
+
+    fn target(&self, relation: &Relation) -> Option<usize> {
+        let target = match relation {
+            Relation::Free => return None,
+            Relation::Pinned(pinned) => &pinned.target,
+            Relation::About { target, .. } => target,
+        };
+        self.layout.find(target).ok()
+    }
+
+    /// Inside a label other than `index` itself.
+    fn in_other_label(&self, index: usize) -> bool {
+        self.layout.ancestors(index).any(|ancestor| {
+            matches!(
+                self.layout.elements()[ancestor].kind,
+                ElementKind::Label { .. }
+            )
+        })
+    }
+}
+
+fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
+    let elements = checked.layout.elements();
+    let mut texts: Vec<(usize, &str, Bounds)> = checked.texts().collect();
+    texts.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
+    let occluders: Vec<(usize, Bounds)> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            matches!(e.kind, ElementKind::Shape { filled: true }) && e.opacity >= OPAQUE
+        })
+        .filter_map(|(index, _)| Some((index, checked.visible(index)?)))
+        .collect();
+
+    for (at, &(first, first_text, first_box)) in texts.iter().enumerate() {
+        for &(second, second_text, second_box) in &texts[at + 1..] {
+            if second_box.left() >= first_box.right() {
+                break;
+            }
+            let Some(overlap) = first_box.intersect(&second_box) else {
+                continue;
+            };
+            let smaller = first_box.height.min(second_box.height);
+            if overlap.width <= TEXT_OVERLAP_WIDTH
+                || overlap.height <= TEXT_OVERLAP_HEIGHT * smaller
+            {
+                continue;
+            }
+            let tolerance = SHADOW_OFFSET * first_box.height.max(second_box.height);
+            if first_text == second_text
+                && (first_box.x - second_box.x).abs() <= tolerance
+                && (first_box.y - second_box.y).abs() <= tolerance
+            {
+                continue;
+            }
+            let (lower, upper) = (first.min(second), first.max(second));
+            let hidden = occluders.iter().any(|&(index, bounds)| {
+                lower < index && index < upper && bounds.contains(&overlap)
+            });
+            if hidden {
+                continue;
+            }
+            let content = |index: usize| match &elements[index].kind {
+                ElementKind::Text { content } => content.clone(),
+                _ => String::new(),
+            };
+            found.push(Diagnostic::TextOverText {
+                a: content(lower),
+                a_owner: checked.owner(lower),
+                b: content(upper),
+                b_owner: checked.owner(upper),
+                bounds: overlap,
+            });
+        }
+    }
+}
+
+fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
+    let layout = checked.layout;
+    let elements = layout.elements();
+    let labels: Vec<(usize, &Relation, Bounds)> = checked.labels().collect();
+    for &(label, relation, body) in &labels {
+        let target = checked.target(relation);
+        let related = |index: usize| {
+            layout.is_within(index, label)
+                || layout.is_within(label, index)
+                || target.is_some_and(|t| layout.is_within(index, t) || layout.is_within(t, index))
+        };
+
+        for (index, element) in elements.iter().enumerate() {
+            let Some(name) = &element.name else { continue };
+            let subject = match element.kind {
+                ElementKind::Zone => false,
+                // Two labels are one finding, reported from the one painted later.
+                ElementKind::Label { .. } => index < label,
+                _ => !checked.in_other_label(index),
+            };
+            if !subject || related(index) || checked.visible(index).is_none() {
+                continue;
+            }
+            let other_target = match &element.kind {
+                ElementKind::Label { relation } => checked.target(relation),
+                _ => None,
+            };
+            if other_target
+                .is_some_and(|t| layout.is_within(label, t) || layout.is_within(t, label))
+            {
+                continue;
+            }
+
+            let leaves = checked.leaves(index);
+            let covered = match element.kind {
+                ElementKind::Label { .. } => {
+                    let own = checked.leaves(label);
+                    let area = |leaves: &[Bounds]| leaves.iter().map(Bounds::area).sum::<f32>();
+                    let other_body = checked.visible(index).unwrap_or(body);
+                    if area(&own) < area(&leaves) {
+                        Checked::covered(&own, &other_body)
+                    } else {
+                        Checked::covered(&leaves, &body)
+                    }
+                }
+                _ => Checked::covered(&leaves, &body),
+            };
+            let Some(covered) = covered.filter(|&covered| covered >= COVERED) else {
+                continue;
+            };
+            let Some(bounds) = checked.visible(index).and_then(|v| v.intersect(&body)) else {
+                continue;
+            };
+            found.push(Diagnostic::LabelCovers {
+                label: checked.name(label),
+                element: name.to_string(),
+                covered,
+                label_on_top: label > index,
+                bounds,
+            });
+        }
+    }
+}
+
+fn label_drift(checked: &Checked, found: &mut Vec<Diagnostic>) {
+    let layout = checked.layout;
+    for (label, relation, _) in checked.labels() {
+        let Some(target) = checked
+            .target(relation)
+            .filter(|&target| resolve::is_shown(layout, target))
+        else {
+            continue;
+        };
+        let body = layout.elements()[label].bounds;
+        let target_box = layout.elements()[target].bounds;
+        let (distance, limit, target_name) = match relation {
+            Relation::Pinned(pinned) => {
+                let wanted = place(body.width, body.height, target_box, pinned);
+                let distance = (wanted.x - body.x).hypot(wanted.y - body.y);
+                (distance, PIN_TOLERANCE, &pinned.target)
+            }
+            Relation::About { target, within } => (body.distance_to(&target_box), *within, target),
+            Relation::Free => continue,
+        };
+        if distance > limit {
+            found.push(Diagnostic::LabelDrift {
+                label: checked.name(label),
+                target: target_name.clone(),
+                distance,
+                limit,
+            });
+        }
+    }
+}
+
+fn label_without_target(checked: &Checked, found: &mut Vec<Diagnostic>) {
+    for (label, relation, _) in checked.labels() {
+        let Relation::About { target, .. } = relation else {
+            continue;
+        };
+        let shown = checked
+            .layout
+            .find(target)
+            .is_ok_and(|index| resolve::is_shown(checked.layout, index));
+        if !shown {
+            found.push(Diagnostic::LabelWithoutTarget {
+                label: checked.name(label),
+                target: target.clone(),
+            });
+        }
+    }
+}
+
+fn text_in_zone(checked: &Checked, found: &mut Vec<Diagnostic>) {
+    let layout = checked.layout;
+    let drawn = layout
+        .elements()
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == ElementKind::Zone)
+        .filter_map(|(index, _)| Some((Some(index), checked.name(index), checked.visible(index)?)));
+    let given = checked
+        .rules
+        .zones
+        .iter()
+        .map(|zone| (None, zone.name.clone(), zone.bounds));
+    let zones: Vec<(Option<usize>, String, Bounds)> = drawn.chain(given).collect();
+
+    for (text, content, bounds) in checked.texts() {
+        let Some(core) = bounds.shrink(ZONE_SHRINK) else {
+            continue;
+        };
+        for (element, zone, zone_box) in &zones {
+            if element.is_some_and(|element| layout.is_within(text, element)) {
+                continue;
+            }
+            if let Some(overlap) = core.intersect(zone_box) {
+                found.push(Diagnostic::TextInZone {
+                    text: content.to_owned(),
+                    owner: checked.owner(text),
+                    zone: zone.clone(),
+                    bounds: overlap,
+                });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::tests::dm_sans;
+    use crate::{Edge, Svgr, keep_clear, label, svgr};
+
+    fn check_frame(frame: Svgr, rules: &LayoutRules) -> Vec<Diagnostic> {
+        let (options, fontdb) = dm_sans();
+        let tree = frame
+            .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
+            .unwrap();
+        check(&Layout::from_tree(&tree), rules)
+    }
+
+    fn checked(frame: Svgr) -> Vec<Diagnostic> {
+        check_frame(frame, &LayoutRules::default())
+    }
+
+    fn pill(x: f32, y: f32, text: &str) -> Svgr<'_> {
+        svgr!(
+            <g>
+                <rect x={x} y={y} width="90" height="30" rx="15" fill="#111" />
+                <text x={x + 12.} y={y + 21.} font-size="18" fill="#fff">{text}</text>
+            </g>
+        )
+    }
+
+    fn room(over: Svgr<'_>) -> Svgr<'_> {
+        svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="wall" x="0" y="0" width="1920" height="600" fill="#cba" />
+                <g id="clock">
+                    <circle cx="742" cy="180" r="25" fill="#fff" />
+                    <text x="730" y="186" font-size="12" fill="#000">"12"</text>
+                </g>
+                {over}
+            </svg>
+        )
+    }
+
+    #[test]
+    fn card_holding_its_own_text_is_quiet() {
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect x="0" y="0" width="1920" height="1080" fill="#fff" />
+                <g id="card">
+                    <rect x="100" y="100" width="400" height="200" rx="20" fill="#eee" />
+                    <text x="120" y="160" font-size="40" fill="#000">"Title"</text>
+                    <text x="120" y="204" font-size="40" fill="#000">"Second line"</text>
+                </g>
+                <rect x="600" y="100" width="400" height="200" fill="#ddd" />
+                <text x="620" y="160" font-size="40" fill="#000">"Unnamed card"</text>
+                {label("pill", pill(1100., 100., "pill"))}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+    }
+
+    #[test]
+    fn a_label_over_a_small_named_element_is_reported_over_a_backdrop_not() {
+        let found = checked(room(label("pstack", pill(730., 170., "pstack")).into()));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let Diagnostic::LabelCovers {
+            label: name,
+            element,
+            covered,
+            label_on_top,
+            ..
+        } = &found[0]
+        else {
+            panic!("{found:?}");
+        };
+        assert_eq!((name.as_str(), element.as_str()), ("pstack", "clock"));
+        assert!(*covered > 0.25 && *covered < 0.75, "{covered}");
+        assert!(label_on_top);
+        assert!(found[0].to_string().contains("covers"), "{}", found[0]);
+
+        let pinned = room(
+            label("pstack", pill(0., 0., "pstack"))
+                .pin_to("clock", Edge::Top, 8.)
+                .into(),
+        );
+        assert_eq!(checked(pinned), vec![]);
+    }
+
+    #[test]
+    fn labels_overlapping_each_other_are_one_finding() {
+        let found = checked(room(svgr!(
+            <g>
+                {label("a", pill(1200., 700., "a"))}
+                {label("b", pill(1220., 705., "b"))}
+            </g>
+        )));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(&found[0], Diagnostic::LabelCovers { label, element, .. } if label == "b" && element == "a"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn overlapping_texts_are_reported_unless_shadowed_or_hidden() {
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <text x="100" y="100" font-size="40" fill="#000">"Overlap"</text>
+                <text x="130" y="110" font-size="40" fill="#000">"Other"</text>
+
+                <text x="502" y="102" font-size="40" fill="#000">"Shadow"</text>
+                <text x="500" y="100" font-size="40" fill="#fff">"Shadow"</text>
+
+                <text x="900" y="100" font-size="40" fill="#000">"Under"</text>
+                <rect x="880" y="40" width="300" height="100" fill="#fff" />
+                <text x="910" y="104" font-size="40" fill="#000">"On top"</text>
+
+                <text x="100" y="300" font-size="40" fill="#000">"First line of"</text>
+                <text x="100" y="344" font-size="40" fill="#000">"a paragraph"</text>
+
+                <text x="100" y="500" font-size="40" fill="#000" opacity="0.19">"Ghost"</text>
+                <text x="110" y="500" font-size="40" fill="#000">"Solid"</text>
+            </svg>
+        ));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            matches!(&found[0], Diagnostic::TextOverText { a, b, .. } if a == "Overlap" && b == "Other"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_faded_label_is_ignored() {
+        let faded =
+            room(svgr!(<g opacity="0.19">{label("pstack", pill(730., 170., "pstack"))}</g>));
+        assert_eq!(checked(faded), vec![]);
+    }
+
+    #[test]
+    fn about_labels_report_drift_and_a_missing_target() {
+        let found = checked(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1920 1080" width="1920" height="1080">
+                <rect id="rail" x="100" y="900" width="600" height="20" fill="#333" />
+                <rect id="moon" x="2000" y="100" width="50" height="50" fill="#fff" />
+                {label("near", pill(300., 820., "near")).about("rail")}
+                {label("command", pill(300., 400., "command")).about("rail")}
+                {label("moonlit", pill(1500., 100., "moon")).about("moon")}
+                {label("lost", pill(1500., 300., "lost")).about("ghost")}
+            </svg>
+        ));
+        assert_eq!(found.len(), 3, "{found:?}");
+        assert!(found.iter().any(|d| matches!(d, Diagnostic::LabelDrift { label, target, distance, limit }
+            if label == "command" && target == "rail" && (*distance - 470.).abs() < 1. && *limit == 96.)), "{found:?}");
+        for (label, target) in [("moonlit", "moon"), ("lost", "ghost")] {
+            assert!(
+                found.contains(&Diagnostic::LabelWithoutTarget {
+                    label: label.into(),
+                    target: target.into()
+                }),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_in_keep_clear_zones() {
+        let frame = || {
+            svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1080 1920" width="1080" height="1920">
+                    <text x="100" y="100" font-size="40" fill="#000">"Top"</text>
+                    <text x="100" y="800" font-size="40" fill="#000">"Middle"</text>
+                    {keep_clear("webcam", svgr!(
+                        <g>
+                            <rect x="600" y="600" width="300" height="200" fill="#333" />
+                            <text x="620" y="780" font-size="24" fill="#fff">"Julio"</text>
+                        </g>
+                    ))}
+                    <text x="640" y="700" font-size="40" fill="#000">"Under cam"</text>
+                </svg>
+            )
+        };
+        let found = check_frame(
+            frame(),
+            &LayoutRules {
+                zones: Zone::shorts(),
+            },
+        );
+        let zones: Vec<(&str, &str)> = found
+            .iter()
+            .filter_map(|d| match d {
+                Diagnostic::TextInZone { text, zone, .. } => Some((text.as_str(), zone.as_str())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            zones,
+            [("Top", "shorts top"), ("Under cam", "webcam")],
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn clipped_text_names_its_owner() {
+        let (options, fontdb) = dm_sans();
+        let frame = svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
+                <g id="card"><text x="150" y="50" font-size="40">"clipped"</text></g>
+            </svg>
+        );
+        let tree = frame
+            .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
+            .unwrap();
+        let mut found = crate::diagnostics::inspect_tree(&tree, 200., 100.);
+        name_text_owners(&Layout::from_tree(&tree), &mut found);
+        assert!(
+            matches!(&found[..], [Diagnostic::TextClipped { owner: Some(owner), .. }] if owner == "card"),
+            "{found:?}"
+        );
+        assert!(
+            found[0].to_string().contains("(in \"card\")"),
+            "{}",
+            found[0]
+        );
+    }
+}

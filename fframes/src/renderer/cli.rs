@@ -23,6 +23,7 @@ use super::{
     sheet,
 };
 use crate::diagnostics::Severity;
+use crate::layout::{Bounds, LayoutRules, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -240,6 +241,55 @@ pub struct InspectArgs {
     /// appears, vanishes or jumps in front of another one instead of moving there.
     #[arg(long)]
     pub pops: bool,
+    /// Also check the layout from the exact boxes (warnings): text over text, labels
+    /// covering named elements, labels away from their targets, text in keep-clear zones.
+    #[arg(long)]
+    pub layout: bool,
+    /// A keep-clear zone for --layout, repeatable: `shorts` (the `YouTube` Shorts and X
+    /// interface, checked on every 1080x1920 video) or `x,y,width,height[:name]` in the
+    /// units of the `viewBox`.
+    #[arg(long, value_parser = parse_zone, requires = "layout")]
+    pub zone: Vec<ZoneArg>,
+}
+
+/// A keep-clear zone of `inspect --zone`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZoneArg {
+    Shorts,
+    Rect(Zone),
+}
+
+fn parse_zone(value: &str) -> Result<ZoneArg, String> {
+    if value == "shorts" {
+        return Ok(ZoneArg::Shorts);
+    }
+    let (rect, name) = value.split_once(':').unwrap_or((value, value));
+    let region = parse_region(rect)?;
+    Ok(ZoneArg::Rect(Zone {
+        name: name.to_owned(),
+        bounds: Bounds::new(
+            region.x as f32,
+            region.y as f32,
+            region.width as f32,
+            region.height as f32,
+        ),
+    }))
+}
+
+/// The zones of `--zone`; Shorts on a 1080x1920 video also without it.
+fn layout_rules<V: Video>(zones: &[ZoneArg]) -> LayoutRules {
+    let mut rules = LayoutRules::default();
+    let portrait = (V::WIDTH, V::HEIGHT) == (1080, 1920);
+    if portrait && !zones.contains(&ZoneArg::Shorts) {
+        rules.zones.extend(Zone::shorts());
+    }
+    for zone in zones {
+        match zone {
+            ZoneArg::Shorts => rules.zones.extend(Zone::shorts()),
+            ZoneArg::Rect(zone) => rules.zones.push(zone.clone()),
+        }
+    }
+    rules
 }
 
 /// A rectangle in the video's pixels.
@@ -1383,40 +1433,44 @@ fn inspect<'a, 'm: 'a, V: Video>(
     frames.dedup();
 
     let mut findings: Vec<Finding> = Vec::new();
-    previewer
-        .inspect_each(&frames, |report| {
-            let frame = report.frame;
-            for diagnostic in report.diagnostics {
-                if diagnostic.severity == Severity::Info && !args.info {
-                    continue;
-                }
-                match findings.iter_mut().find(|f| f.key == diagnostic.key) {
-                    Some(finding) => {
-                        finding.last_frame = frame;
-                        finding.last_seconds = report.seconds;
-                        finding.frames += 1;
-                        for scene in &report.scenes {
-                            if !finding.scenes.contains(scene) {
-                                finding.scenes.push(scene.clone());
-                            }
+    let rules = args.layout.then(|| layout_rules::<V>(&args.zone));
+    let mut collect = |report: FrameReport| {
+        let frame = report.frame;
+        for diagnostic in report.diagnostics {
+            if diagnostic.severity == Severity::Info && !args.info {
+                continue;
+            }
+            match findings.iter_mut().find(|f| f.key == diagnostic.key) {
+                Some(finding) => {
+                    finding.last_frame = frame;
+                    finding.last_seconds = report.seconds;
+                    finding.frames += 1;
+                    for scene in &report.scenes {
+                        if !finding.scenes.contains(scene) {
+                            finding.scenes.push(scene.clone());
                         }
                     }
-                    None => findings.push(Finding {
-                        severity: diagnostic.severity,
-                        key: diagnostic.key,
-                        message: diagnostic.message,
-                        first_frame: frame,
-                        last_frame: frame,
-                        first_seconds: report.seconds,
-                        last_seconds: report.seconds,
-                        frames: 1,
-                        scenes: report.scenes.clone(),
-                    }),
                 }
+                None => findings.push(Finding {
+                    severity: diagnostic.severity,
+                    key: diagnostic.key,
+                    message: diagnostic.message,
+                    first_frame: frame,
+                    last_frame: frame,
+                    first_seconds: report.seconds,
+                    last_seconds: report.seconds,
+                    frames: 1,
+                    scenes: report.scenes.clone(),
+                }),
             }
-            Ok(())
-        })
-        .map_err(err)?;
+        }
+        Ok(())
+    };
+    match &rules {
+        Some(rules) => previewer.inspect_layout_each(&frames, rules, &mut collect),
+        None => previewer.inspect_each(&frames, &mut collect),
+    }
+    .map_err(err)?;
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -1927,8 +1981,48 @@ mod tests {
         let cli = Cli::<NoArgs>::try_parse_from(["video", "inspect", "Intro", "--pops"]).unwrap();
         assert!(matches!(
             cli.command,
-            Some(Command::Inspect(InspectArgs { pops: true, .. }))
+            Some(Command::Inspect(InspectArgs { pops: true, layout: false, ref zone, .. })) if zone.is_empty()
         ));
+    }
+
+    #[test]
+    fn parses_layout_zones() {
+        let cli = Cli::<NoArgs>::try_parse_from([
+            "video",
+            "inspect",
+            "--layout",
+            "--zone",
+            "shorts",
+            "--zone",
+            "1536,0,384,253:webcam",
+            "--zone",
+            "10,10,100,100",
+        ])
+        .unwrap();
+        let Some(Command::Inspect(args)) = cli.command else {
+            panic!("inspect expected");
+        };
+        assert!(args.layout);
+        let zone = |name: &str, x, y, w, h| {
+            ZoneArg::Rect(Zone {
+                name: name.into(),
+                bounds: Bounds::new(x, y, w, h),
+            })
+        };
+        assert_eq!(
+            args.zone,
+            [
+                ZoneArg::Shorts,
+                zone("webcam", 1536., 0., 384., 253.),
+                zone("10,10,100,100", 10., 10., 100., 100.),
+            ]
+        );
+
+        assert!(
+            Cli::<NoArgs>::try_parse_from(["video", "inspect", "--zone", "shorts"]).is_err(),
+            "--zone needs --layout"
+        );
+        assert!(parse_zone("1,2,3").is_err());
     }
 
     #[test]

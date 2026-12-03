@@ -28,10 +28,12 @@
 //! wrapper and converts again, so such frames take about two conversions. If the target is not
 //! in the frame or not visible, the label is not drawn. The web editor draws labels where they
 //! were authored.
+mod check;
 mod index;
 mod resolve;
 mod role;
 
+pub use check::*;
 pub use index::*;
 pub(crate) use resolve::{Plan, place_pins};
 
@@ -309,5 +311,25 @@ impl Bounds {
 
     pub(crate) fn to_array(self) -> [f32; 4] {
         [self.x, self.y, self.width, self.height]
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    /// DM Sans from the repository: usvgr's default family is not on every CI runner, and
+    /// text without a font has no box.
+    pub(crate) fn dm_sans() -> (usvgr::Options<'static>, usvgr::fontdb::Database) {
+        let mut fontdb = usvgr::fontdb::Database::new();
+        fontdb
+            .load_font_file(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../cargo-fframes/templates/DMSans-Medium.ttf"
+            ))
+            .expect("the scaffolder's font is part of the repository");
+        let options = usvgr::Options {
+            font_family: "DM Sans".to_owned(),
+            ..Default::default()
+        };
+        (options, fontdb)
     }
 }

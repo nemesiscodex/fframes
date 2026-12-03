@@ -4,6 +4,7 @@
 use super::FFramesRendererRuntime;
 use super::renderer_error::{FFramesRendererError, FFramesRendererResult};
 use crate::diagnostics::{self, Diagnostic};
+use crate::layout::{self, Layout, LayoutRules};
 use crate::{
     AudioTimelineSamples, Color, FFramesContext, Frame, RenderOptions, ResolvedRenderingTimeline,
     TextCache, TimeBase, TimelineIndex, Video, VideoDecodersWorker, VideoSize, usvgr,
@@ -432,6 +433,17 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         self.convert_frame(frame, false)
     }
 
+    /// The final box of every element of a frame, labels placed.
+    ///
+    /// ```ignore
+    /// let layout = previewer.layout(frame)?;
+    /// let (chef, pill) = (layout.get("chef").unwrap(), layout.get("pstack").unwrap());
+    /// assert!((chef.bounds.top() - pill.bounds.bottom() - 24.).abs() < 0.01);
+    /// ```
+    pub fn layout(&mut self, frame: usize) -> FFramesRendererResult<Layout> {
+        Ok(Layout::from_tree(&self.svg_tree(frame)?))
+    }
+
     /// [`Self::svg_tree`] for a renderer, which may draw [`usvgr::Node::FastShape`] natively.
     fn convert_frame(
         &mut self,
@@ -458,7 +470,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     fn convert_each<T: Send>(
         &mut self,
         frames: &[usize],
-        batch: Batch,
+        batch: Batch<'_>,
         keep: impl Fn(usvgr::Tree) -> T + Sync,
         mut each: impl FnMut(
             usize,
@@ -486,6 +498,11 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
                     tree.size().width(),
                     tree.size().height(),
                 ));
+                if let Some(rules) = batch.layout {
+                    let layout = Layout::from_tree(tree);
+                    layout::name_text_owners(&layout, &mut found);
+                    found.extend(layout::check(&layout, rules));
+                }
             }
             (tree.map(&keep), found)
         };
@@ -575,6 +592,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: false,
+            layout: None,
             threads: convert_threads(),
             schedule: Schedule::Ahead,
         };
@@ -613,6 +631,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: true,
+            layout: None,
             threads,
             schedule: Schedule::Ahead,
         };
@@ -633,7 +652,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     /// panics) without rasterizing it.
     pub fn inspect(&mut self, frame: usize) -> FFramesRendererResult<FrameReport> {
         let mut inspected = None;
-        self.inspect_on(&[frame], 1, |report| {
+        self.inspect_on(&[frame], 1, None, |report| {
             inspected = Some(report);
             Ok(())
         })?;
@@ -647,18 +666,31 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         frames: &[usize],
         each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
-        self.inspect_on(frames, convert_threads(), each)
+        self.inspect_on(frames, convert_threads(), None, each)
+    }
+
+    /// [`Self::inspect_each`] that also checks the layout of every frame against `rules`
+    /// (`inspect --layout`), see [`layout::check`].
+    pub fn inspect_layout_each(
+        &mut self,
+        frames: &[usize],
+        rules: &LayoutRules,
+        each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.inspect_on(frames, convert_threads(), Some(rules), each)
     }
 
     fn inspect_on(
         &mut self,
         frames: &[usize],
         threads: usize,
+        layout: Option<&LayoutRules>,
         mut each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
         let batch = Batch {
             fast_shapes: false,
             inspect: true,
+            layout,
             threads,
             schedule: Schedule::Parts,
         };
@@ -779,11 +811,13 @@ pub(super) fn default_svgr_rasterizer() -> Option<Box<dyn crate::SvgrRasterizer 
 
 /// How [`Previewer::convert_each`] converts frames.
 #[derive(Clone, Copy)]
-struct Batch {
+struct Batch<'r> {
     /// See [`FrameRenderer::fast_shapes`].
     fast_shapes: bool,
     /// Report the problems found while converting and those of [`diagnostics::inspect_tree`].
     inspect: bool,
+    /// With `inspect`, also check the layout, see [`layout::check`].
+    layout: Option<&'r LayoutRules>,
     threads: usize,
     schedule: Schedule,
 }
@@ -1163,7 +1197,7 @@ mod batch_tests {
         let mut previewer = Previewer::new(&video, &RenderOptions::default()).unwrap();
         let mut reports = Vec::new();
         previewer
-            .inspect_on(&FRAMES, 4, |report| {
+            .inspect_on(&FRAMES, 4, None, |report| {
                 reports.push(without_fonts(report));
                 Ok(())
             })

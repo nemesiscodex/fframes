@@ -42,6 +42,8 @@ pub struct Element {
     pub(crate) parent: Option<usize>,
     /// Descendants are `index + 1..subtree_end`.
     pub(crate) subtree_end: usize,
+    /// Under a mask: what is painted cannot be told from the boxes.
+    pub(crate) masked: bool,
     pub(crate) abs_transform: usvgr::Transform,
     /// The element's own `transform` (groups only, identity for the rest).
     pub(crate) transform: usvgr::Transform,
@@ -105,6 +107,7 @@ impl Layout {
             &Inherited {
                 opacity: 1.,
                 clip: None,
+                masked: false,
                 parent: None,
                 owner: None,
             },
@@ -164,6 +167,7 @@ impl Layout {
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
+    masked: bool,
     parent: Option<usize>,
     owner: Option<usize>,
 }
@@ -266,6 +270,7 @@ impl Walk<'_> {
             visible_bounds: None,
             opacity,
             subtree_end: index + 1,
+            masked: inherited.masked,
             abs_transform,
             transform: usvgr::Transform::identity(),
             role_id,
@@ -304,6 +309,7 @@ impl Walk<'_> {
                 opacity,
                 clip,
                 parent: Some(index),
+                masked: inherited.masked || group.mask().is_some(),
                 owner: if named { Some(index) } else { inherited.owner },
             },
         );
@@ -349,21 +355,7 @@ fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, bool, Option<Bounds>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    pub(crate) fn dm_sans() -> (usvgr::Options<'static>, usvgr::fontdb::Database) {
-        let mut fontdb = usvgr::fontdb::Database::new();
-        fontdb
-            .load_font_file(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/../cargo-fframes/templates/DMSans-Medium.ttf"
-            ))
-            .expect("the scaffolder's font is part of the repository");
-        let options = usvgr::Options {
-            font_family: "DM Sans".to_owned(),
-            ..Default::default()
-        };
-        (options, fontdb)
-    }
+    use crate::layout::tests::dm_sans;
 
     fn layout(svg: &str) -> Layout {
         let (options, fontdb) = dm_sans();
