@@ -246,8 +246,7 @@ impl std::fmt::Display for Diagnostic {
                 if *label_on_top {
                     write!(
                         f,
-                        "label \"{label}\" covers {covered:.0}% of \"{element}\" ({at}); move it \
-                         with .along()/.offset() or pin it to another edge"
+                        "label \"{label}\" covers {covered:.0}% of \"{element}\" ({at})"
                     )
                 } else {
                     write!(

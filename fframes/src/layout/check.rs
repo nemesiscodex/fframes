@@ -94,6 +94,7 @@ pub fn check(layout: &Layout, rules: &LayoutRules) -> Vec<Diagnostic> {
 }
 
 /// Names the nearest named element around the text of `TextClipped` and `TextOffCanvas`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn name_text_owners(layout: &Layout, diagnostics: &mut [Diagnostic]) {
     let elements = layout.elements();
     for diagnostic in diagnostics {
