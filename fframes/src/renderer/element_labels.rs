@@ -1,6 +1,7 @@
 //! Outlines and labels the elements of a frame that have an `id`, to tell which shape is which
 //! in a rendered PNG (`frame --ids`).
 use super::{FFramesRendererError, FFramesRendererResult, RgbaFrame, sheet};
+use crate::layout::{Bounds, role};
 use crate::usvgr;
 use serde::Serialize;
 use std::fmt::Write as _;
@@ -13,7 +14,7 @@ const MAX_LABELS: usize = 400;
 #[derive(Debug, Clone, Serialize)]
 pub struct LabelledElement {
     pub id: String,
-    /// `path`, `group`, `image` or `text`.
+    /// `path`, `group`, `image`, `text` or `label` (by its name).
     pub kind: &'static str,
     pub x: f32,
     pub y: f32,
@@ -66,8 +67,12 @@ fn collect(group: &usvgr::Group, out: &mut Vec<LabelledElement>) {
                     usvgr::Node::Image(_) => ("image", None),
                     usvgr::Node::Text(_) => ("text", None),
                 };
+                let (id, kind) = match role::decode(id) {
+                    Some((name, _)) => (name, "label"),
+                    None => (id.to_owned(), kind),
+                };
                 out.push(LabelledElement {
-                    id: id.to_owned(),
+                    id,
                     kind,
                     x: bbox.x(),
                     y: bbox.y(),
@@ -90,21 +95,29 @@ pub fn labelled_elements(tree: &usvgr::Tree) -> Vec<LabelledElement> {
     elements
 }
 
-fn escape_xml(text: &str) -> String {
+pub(super) fn escape_xml(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
 }
 
-/// Draws `elements` of `tree` over `frame` (a render of the same tree): path outlines, boxes
-/// around groups, images and text, and the `id` of each.
-pub fn draw_labels(
+/// How an overlay over a frame writes its SVG.
+pub(super) struct Pen {
+    /// One pixel of the frame in the overlay's units: lines and type keep the same size in
+    /// pixels however large the frame is rendered.
+    pub unit: f32,
+    /// Escaped for an attribute.
+    pub family: String,
+}
+
+/// Renders the SVG elements `body` writes, in the units of `view_box`, over `frame`.
+pub(super) fn draw_over(
     frame: &RgbaFrame,
-    tree: &usvgr::Tree,
-    elements: &[LabelledElement],
+    view_box: Bounds,
     fontdb: &usvgr::fontdb::Database,
     font_family: &str,
+    body: impl FnOnce(&Pen) -> String,
 ) -> FFramesRendererResult<RgbaFrame> {
     // Labels need a font even when the video brings none.
     let system;
@@ -116,12 +129,58 @@ pub fn draw_labels(
         system = db;
         &system
     };
-    let size = tree.size();
-    // Lines and type keep the same size in pixels however large the frame is rendered.
-    let unit = size.width() / frame.width as f32;
-    let font_size = 12. * unit;
-    let family = escape_xml(&sheet::label_font_family(fontdb, font_family));
+    let pen = Pen {
+        unit: view_box.width / frame.width as f32,
+        family: escape_xml(&sheet::label_font_family(fontdb, font_family)),
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="{} {} {} {}">{}</svg>"#,
+        frame.width,
+        frame.height,
+        view_box.x,
+        view_box.y,
+        view_box.width,
+        view_box.height,
+        body(&pen)
+    );
+    let overlay = usvgr::Tree::from_str(&svg, &usvgr::Options::default(), fontdb)
+        .map_err(|err| FFramesRendererError::Internal(format!("frame overlay: {err}")))?;
+    let mut pixmap = sheet::to_pixmap(frame)?;
+    let ctx = svgr::Context::new_from_pixmap_unsafe(&pixmap);
+    svgr::render(
+        &overlay,
+        super::fit_transform(&overlay, frame.width, frame.height),
+        &mut pixmap.as_mut(),
+        &mut svgr::SvgrCache::none(),
+        &svgr::PixmapPool::new(),
+        &ctx,
+    );
+    Ok(RgbaFrame::from_premultiplied(
+        frame.width,
+        frame.height,
+        pixmap.take(),
+    ))
+}
 
+/// Draws `elements` of `tree` over `frame` (a render of the same tree): path outlines, boxes
+/// around groups, images and text, and the `id` of each.
+pub fn draw_labels(
+    frame: &RgbaFrame,
+    tree: &usvgr::Tree,
+    elements: &[LabelledElement],
+    fontdb: &usvgr::fontdb::Database,
+    font_family: &str,
+) -> FFramesRendererResult<RgbaFrame> {
+    let size = tree.size();
+    let view_box = Bounds::new(0., 0., size.width(), size.height());
+    draw_over(frame, view_box, fontdb, font_family, |pen| {
+        label_elements(elements, pen)
+    })
+}
+
+fn label_elements(elements: &[LabelledElement], pen: &Pen) -> String {
+    let (unit, family) = (pen.unit, &pen.family);
+    let font_size = 12. * unit;
     let mut shapes = String::new();
     let mut labels = String::new();
     for element in elements.iter().take(MAX_LABELS) {
@@ -179,29 +238,33 @@ pub fn draw_labels(
             y,
         );
     }
+    shapes + &labels
+}
 
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}" viewBox="0 0 {} {}">{shapes}{labels}</svg>"#,
-        frame.width,
-        frame.height,
-        size.width(),
-        size.height()
-    );
-    let overlay = usvgr::Tree::from_str(&svg, &usvgr::Options::default(), fontdb)
-        .map_err(|err| FFramesRendererError::Internal(format!("element labels: {err}")))?;
-    let mut pixmap = sheet::to_pixmap(frame)?;
-    let ctx = svgr::Context::new_from_pixmap_unsafe(&pixmap);
-    svgr::render(
-        &overlay,
-        super::fit_transform(&overlay, frame.width, frame.height),
-        &mut pixmap.as_mut(),
-        &mut svgr::SvgrCache::none(),
-        &svgr::PixmapPool::new(),
-        &ctx,
-    );
-    Ok(RgbaFrame::from_premultiplied(
-        frame.width,
-        frame.height,
-        pixmap.take(),
-    ))
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_box_the_geometry_not_the_stroke() {
+        let tree = usvgr::Tree::from_str(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">
+                <g id="card"><rect id="box" x="10" y="10" width="100" height="100" fill="#fff" stroke="#000" stroke-width="10"/></g>
+            </svg>"##,
+            &usvgr::Options::default(),
+            &usvgr::fontdb::Database::new(),
+        )
+        .unwrap();
+        let boxes: Vec<_> = labelled_elements(&tree)
+            .iter()
+            .map(|e| (e.id.clone(), [e.x, e.y, e.width, e.height]))
+            .collect();
+        assert_eq!(
+            boxes,
+            [
+                ("card".to_owned(), [10., 10., 100., 100.]),
+                ("box".to_owned(), [10., 10., 100., 100.]),
+            ]
+        );
+    }
 }

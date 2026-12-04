@@ -141,7 +141,9 @@ pub mod animation;
 pub mod captions;
 pub mod diagnostics;
 pub mod error;
+pub mod layout;
 pub mod log;
+pub use layout::{Edge, label};
 
 #[cfg(test)]
 mod tests;

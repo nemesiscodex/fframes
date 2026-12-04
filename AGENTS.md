@@ -435,6 +435,60 @@ Use the same `FontQuery` values in the `<text>` attributes (`font-family`, `font
 `font-weight`) so what is measured is what is drawn. `font-weight` is a number from 1 to
 1000, written or as `{expr}`, or `normal`/`bold`; a number outside that range is ignored.
 
+### 5b. Labels
+
+Pin a label to the element it names instead of typing its screen position. It follows the
+element through transforms and camera moves:
+
+```rust
+use fframes::{Edge, label};
+
+// Any element with an `id` is a target. Author the label anywhere, at 0,0 is fine.
+fframes::svgr!(<svg ...>
+    <g transform={camera}>
+        <g id="clock">{clock}</g>
+        <g id="chef">{chef}</g>
+        // Placed by hand; `inspect --layout` reports what it covers and how far it is.
+        {label("note", note).about("chef")}
+    </g>
+    // At the root: the same size at every zoom, 24 units above the chef.
+    {label("pstack", pill).pin_to("chef", Edge::Top, 24.).along(0.35).offset(0., rise)}
+</svg>)
+```
+
+- `pin_to(target, edge, gap)` puts the label's box (text measured from its font) `gap` units
+  outside `edge` (`Top`, `Bottom`, `Left`, `Right`, `Center`) of the target's box, centred;
+  `.along(0..1)` slides it along the edge, `.offset(dx, dy)` moves it after placing.
+- A label at the root keeps its size while the camera zooms; one inside the camera layer
+  scales with it, the gap stays in screen units either way.
+- If no part of the target is on screen at 0.2 opacity or more (its groups' opacity times its
+  paint's), the label is not drawn. A part fainter than a fifth of the target's opacity (an
+  outline drawn at 0 between flashes) does not widen its box. A missing or duplicated target
+  id hides the label too, and `inspect` reports it.
+- `label(name, card).about(target)` leaves a hand-placed label where it is but tells
+  `inspect --layout` what it labels (`.within(d)`, default 96 units).
+- Draw a label's leader line inside the label: an `about` label is as far from its target as
+  its nearest visible part, the leader included, and lines (stroke-only paths) never cover
+  anything.
+- Frames with pinned labels convert twice (measure, then place). Pins require the
+  `compile-time-svgtree` feature (the default `renderer` feature of the examples); without
+  it, and in the web editor, a label is drawn where it was authored.
+- A label pinned to a target inside another pinned label is placed as if the clip paths
+  inside that label moved with it, and they are not applied: a target such a clip hides
+  still gets its label.
+- `previewer.layout(frame)?` gives every element's final box (`layout.get("chef")`).
+- `inspect --layout` reports facts, not verdicts: `label "note" covers 100% of "clock" by part
+  boxes`. Read each one and decide whether that part may be covered at that time; move or pin
+  the label when it may not. The facts compare boxes, not painted pixels: the boxes of the
+  parts (texts, images, filled shapes) of a label and an element, so a label in the hole of a
+  ring still covers the ring, and the boxes of glyph contours for text.
+- `frame 2.8s --layout` draws those facts over the PNG: label boxes green with no fact and red
+  when one names them or their text, targets blue and dashed with a line from their label, box
+  overlaps filled red, `--zone` rectangles amber, a legend at the bottom. Each tag sits outside
+  its box, on the side with the most room, clear of labels, text and other tags (in a frame
+  with no such place, where it covers least); a leader (a label drawn only with lines) has no
+  tag, and a green label's name is left out when it has no clear place.
+
 ### 6. Scenes (optional)
 
 Split a long video into `Scene` implementations and let the framework place them on the timeline.
@@ -801,6 +855,8 @@ See `examples/teej-podcast/src/main.rs`; `cargo fframes new` generates the same 
 | `svg TIME` | the frame as SVG after conversion |
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
+| `inspect --layout [--zone x,y,w,h[:name]]` | also reports layout facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a label over a named element that is not its target (share of the area of the element's part boxes, from 2%), `about` labels further than `within` from their target or without it on screen, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
+| `frame TIMES --layout [--zone ...]` | the frames with the facts of `inspect --layout` drawn over them: labels green (no fact) or red (named in one), targets blue, overlaps red, zones amber; lists the same facts |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
@@ -879,6 +935,7 @@ Look at the video without playing it (`R` = `cargo run --release -p my-video --`
 ```bash
 $R timeline                         # the structure is what you intended
 $R inspect                          # no errors or warnings in any frame
+$R inspect --layout                 # what each label covers, and when: is each one fine there?
 $R strip -n 12                      # overall flow; `strip Intro -n 8` for one scene
 $R frame Intro@end,Outro@50%        # full size details, check text stays inside its boxes
 $R audio analyze --waveform w.png   # levels, silence, cue positions

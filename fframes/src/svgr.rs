@@ -12,15 +12,31 @@ pub struct Svgr<'a> {
 }
 
 impl<'a> Svgr<'a> {
+    /// Labels pinned with [`crate::layout::Label::pin_to`] are placed next to their targets,
+    /// which takes a second conversion.
     #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
     pub fn into_svg_tree(
-        self,
+        mut self,
         opt: &usvgr::Options,
         cache: &mut usvgr::Cache,
         fontdb: &usvgr::fontdb::Database,
     ) -> Result<usvgr::Tree> {
-        usvgr::Tree::from_nested_svgtree_with_cache(&self.svg_tree, opt, cache, fontdb)
-            .map_err(FFramesError::ParserError)
+        let mut convert = |svgr: &Self| {
+            usvgr::Tree::from_nested_svgtree_with_cache(&svgr.svg_tree, opt, cache, fontdb)
+                .map_err(FFramesError::ParserError)
+        };
+        let Some(prepared) = crate::layout::prepare_pins(&mut self.svg_tree.nodes) else {
+            return convert(&self);
+        };
+        let stash = prepared.prune(&mut self.svg_tree.nodes);
+        let pruned = !stash.is_empty();
+        let tree = convert(&self)?;
+        stash.restore(&mut self.svg_tree.nodes);
+        if crate::layout::place_pins(&tree, &mut self.svg_tree.nodes) || pruned {
+            convert(&self)
+        } else {
+            Ok(tree)
+        }
     }
 
     #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
