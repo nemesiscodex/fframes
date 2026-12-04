@@ -1263,6 +1263,7 @@ fn timeline<'a, 'm: 'a, V: Video>(json: bool, previewer: &Previewer<'a, 'm, V>) 
 #[derive(Serialize)]
 struct Finding {
     severity: Severity,
+    #[cfg(test)]
     #[serde(skip)]
     key: String,
     /// The message as seen in the first frame, or in the frame where a layout fact is largest.
@@ -1289,6 +1290,8 @@ struct Finding {
 /// comes back is a new episode, a finding of its own with its own times and scenes.
 struct Findings {
     list: Vec<Finding>,
+    /// Index in `list` of the latest finding for each key.
+    latest: std::collections::HashMap<String, usize>,
     episodes: bool,
     info: bool,
     /// The frame checked before the one being added.
@@ -1299,6 +1302,7 @@ impl Findings {
     fn new(episodes: bool, info: bool) -> Self {
         Self {
             list: Vec::new(),
+            latest: std::collections::HashMap::new(),
             episodes,
             info,
             previous: None,
@@ -1313,32 +1317,37 @@ impl Findings {
                 continue;
             }
             let amount = diagnostic.diagnostic.amount();
-            let open = self.list.iter_mut().rev().find(|f| {
-                f.key == diagnostic.key
-                    && (!self.episodes || f.last_frame == frame || Some(f.last_frame) == previous)
+            let open = self.latest.get(&diagnostic.key).copied().filter(|&i| {
+                let f = &self.list[i];
+                !self.episodes || f.last_frame == frame || Some(f.last_frame) == previous
             });
-            match open {
-                Some(finding) => {
-                    if finding.last_frame != frame {
-                        finding.last_frame = frame;
-                        finding.last_seconds = report.seconds;
-                        finding.frames += 1;
-                    }
-                    for scene in &report.scenes {
-                        if !finding.scenes.contains(scene) {
-                            finding.scenes.push(scene.clone());
-                        }
-                    }
-                    if amount > finding.largest {
-                        finding.message = diagnostic.message;
-                        finding.largest = amount;
-                        finding.peak_frame = Some(frame);
-                        finding.peak_seconds = Some(report.seconds);
+            if let Some(index) = open {
+                let finding = &mut self.list[index];
+                if finding.last_frame != frame {
+                    finding.last_frame = frame;
+                    finding.last_seconds = report.seconds;
+                    finding.frames += 1;
+                }
+                for scene in &report.scenes {
+                    if !finding.scenes.contains(scene) {
+                        finding.scenes.push(scene.clone());
                     }
                 }
-                None => self.list.push(Finding {
+                if amount > finding.largest {
+                    finding.message = diagnostic.message;
+                    finding.largest = amount;
+                    finding.peak_frame = Some(frame);
+                    finding.peak_seconds = Some(report.seconds);
+                }
+            } else {
+                let index = self.list.len();
+                #[cfg(test)]
+                let key = diagnostic.key.clone();
+                self.latest.insert(diagnostic.key, index);
+                self.list.push(Finding {
                     severity: diagnostic.severity,
-                    key: diagnostic.key,
+                    #[cfg(test)]
+                    key,
                     message: diagnostic.message,
                     first_frame: frame,
                     last_frame: frame,
@@ -1349,7 +1358,7 @@ impl Findings {
                     largest: amount,
                     peak_frame: amount.map(|_| frame),
                     peak_seconds: amount.map(|_| report.seconds),
-                }),
+                });
             }
         }
     }
@@ -1473,6 +1482,7 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
             }
             Finding {
                 severity: Severity::Warning,
+                #[cfg(test)]
                 key: format!("pop:{first}:{}:{}", pop.x, pop.y),
                 message: format!(
                     "pop at {x:.0},{y:.0} {w:.0}x{h:.0}{repeats}: the picture {what}; compare \

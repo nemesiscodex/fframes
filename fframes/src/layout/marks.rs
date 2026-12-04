@@ -44,7 +44,11 @@ pub(crate) enum MarkKind {
 
 /// The marks of a frame, from its layout, the `zones` and the facts found in it (`found`, the
 /// frame's diagnostics).
-pub(crate) fn marks(layout: &Layout, zones: &[Zone], found: &[Diagnostic]) -> Marks {
+pub(crate) fn marks<'a>(
+    layout: &Layout,
+    zones: &[Zone],
+    found: impl IntoIterator<Item = &'a Diagnostic>,
+) -> Marks {
     let elements = layout.elements();
     let mark = |kind, bounds, tag: Option<String>| Mark { kind, bounds, tag };
     let mut marks: Vec<Mark> = zones
@@ -142,7 +146,7 @@ pub(crate) fn marks(layout: &Layout, zones: &[Zone], found: &[Diagnostic]) -> Ma
     let mut keep_clear: Vec<Bounds> = elements
         .iter()
         .zip(&visible)
-        .filter(|(element, _)| matches!(element.kind, ElementKind::Text { .. }))
+        .filter(|(element, _)| element.kind == ElementKind::Text)
         .filter_map(|(_, visible)| *visible)
         .collect();
     let mut targets = Vec::new();
@@ -170,8 +174,12 @@ pub(crate) fn marks(layout: &Layout, zones: &[Zone], found: &[Diagnostic]) -> Ma
                 targets.push(target_mark);
             }
             if let Some((from, to)) = nearest_points(&body, &target_box) {
-                let span = Bounds::new(from.0.min(to.0), from.1.min(to.1), 0., 0.);
-                let span = span.union(&Bounds::new(from.0.max(to.0), from.1.max(to.1), 0., 0.));
+                let span = Bounds::new(
+                    from.0.min(to.0),
+                    from.1.min(to.1),
+                    (from.0 - to.0).abs(),
+                    (from.1 - to.1).abs(),
+                );
                 links.push(mark(MarkKind::Link { from, to }, span, None));
             }
         }
@@ -248,12 +256,12 @@ mod tests {
         let tree = frame
             .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
             .unwrap();
-        let layout = Layout::with_ink(&tree);
         let zones = [Zone {
             name: "webcam".into(),
             bounds: Bounds::new(1500., 0., 420., 300.),
         }];
-        let marks = marks(&layout, &zones, &check(&layout, &zones)).marks;
+        let (layout, found) = check(&tree, &zones);
+        let marks = marks(&layout, &zones, &found).marks;
 
         let tags = |kind: MarkKind| -> Vec<&str> {
             marks
@@ -305,14 +313,14 @@ mod tests {
         let tree = frame
             .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
             .unwrap();
-        let layout = Layout::with_ink(&tree);
         let zones = [Zone {
             name: "webcam".into(),
             bounds: Bounds::new(1500., 0., 420., 300.),
         }];
         let mut found = crate::diagnostics::inspect_tree(&tree, 1920., 1080.);
+        let (layout, checks) = check(&tree, &zones);
         crate::layout::name_text_owners(&layout, &mut found);
-        found.extend(check(&layout, &zones));
+        found.extend(checks);
         let marks = marks(&layout, &zones, &found).marks;
         let kinds: Vec<(MarkKind, &str)> = marks
             .iter()

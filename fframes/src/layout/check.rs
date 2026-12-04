@@ -6,6 +6,9 @@
 //! counts as painted: a part takes part only at an effective opacity (its groups' times its
 //! paint's) of at least 0.2 and with a visible box, a group only through such parts, and
 //! masked content not at all, its painted area cannot be told from boxes.
+use std::cell::OnceCell;
+
+use super::index::paint_opacity;
 use super::{Bounds, Element, ElementKind, Layout, MIN_OPACITY, Relation};
 use crate::diagnostics::Diagnostic;
 
@@ -24,38 +27,51 @@ pub struct Zone {
     pub bounds: Bounds,
 }
 
-/// The layout facts of one frame: text over text, labels over named elements, `about` labels
-/// away from their target, text in `zones`.
-pub(crate) fn check(layout: &Layout, zones: &[Zone]) -> Vec<Diagnostic> {
+/// Builds the frame's [`Layout`] and checks its layout facts: text over text, labels over named
+/// elements, `about` labels away from their target, text in `zones`.
+pub(crate) fn check(tree: &usvgr::Tree, zones: &[Zone]) -> (Layout, Vec<Diagnostic>) {
+    let mut raw_texts = Vec::new();
+    let layout = Layout::build(tree, &mut |index, node| {
+        if let usvgr::Node::Text(text) = node {
+            raw_texts.push((index, text.as_ref()));
+        }
+    });
     let checked = Checked {
-        layout,
-        visible: checked_boxes(layout),
+        layout: &layout,
+        visible: checked_boxes(&layout),
     };
+    let texts = checked.texts(&raw_texts);
     let mut found = Vec::new();
-    text_over_text(&checked, &mut found);
+    text_over_text(&checked, &texts, &mut found);
     label_covers(&checked, &mut found);
     about_labels(&checked, &mut found);
-    text_in_zones(&checked, zones, &mut found);
-    found
+    if !zones.is_empty() {
+        text_in_zones(&checked, &texts, zones, &mut found);
+    }
+    (layout, found)
 }
 
 /// The visible box of every element as the checks see it, `None` for one that takes no part,
 /// see the module documentation.
 pub(super) fn checked_boxes(layout: &Layout) -> Vec<Option<Bounds>> {
     let elements = layout.elements();
-    let seen = |part: &Element| {
-        (part.opacity >= MIN_OPACITY && !part.masked)
-            .then_some(part.visible_bounds)
-            .flatten()
-    };
-    (0..elements.len())
-        .map(|index| {
-            layout
-                .painted_parts(index)
-                .filter_map(|part| seen(&elements[part]))
-                .reduce(|a, b| a.union(&b))
-        })
-        .collect()
+    let mut visible = vec![None; elements.len()];
+    for (index, element) in elements.iter().enumerate().rev() {
+        if !matches!(element.kind, ElementKind::Group | ElementKind::Label { .. })
+            && element.painted
+            && element.opacity >= MIN_OPACITY
+            && !element.masked
+        {
+            visible[index] = element.visible_bounds;
+        }
+        if !matches!(element.kind, ElementKind::Label { .. })
+            && let Some(parent) = element.parent
+        {
+            let child = visible[index];
+            Bounds::union_into(&mut visible[parent], child);
+        }
+    }
+    visible
 }
 
 /// A part that paints its whole box: text, an image or a filled shape, not a stroke-only line
@@ -75,10 +91,115 @@ pub(crate) fn name_text_owners(layout: &Layout, diagnostics: &mut [Diagnostic]) 
         };
         *owner = elements
             .iter()
-            .find(|e| matches!(e.kind, ElementKind::Text { .. }) && e.bounds.to_array() == *bbox)
+            .find(|e| e.kind == ElementKind::Text && e.bounds.to_array() == *bbox)
             .and_then(|text| text.owner)
             .and_then(|owner| elements[owner].name.as_deref())
             .map(str::to_owned);
+    }
+}
+
+struct TextEntry<'t> {
+    index: usize,
+    text: &'t usvgr::Text,
+    area: Bounds,
+    /// [`contour_reach`] clipped to `area`: texts whose reaches miss never compute glyph boxes.
+    coarse: Bounds,
+    ink: OnceCell<Option<(Bounds, Vec<Bounds>)>>,
+}
+
+impl TextEntry<'_> {
+    fn ink(&self, layout: &Layout) -> Option<&(Bounds, Vec<Bounds>)> {
+        self.ink
+            .get_or_init(|| {
+                let elements = layout.elements();
+                let inherited_opacity = elements[self.index]
+                    .parent
+                    .map_or(1., |p| elements[p].opacity);
+                let mut boxes = Vec::new();
+                glyph_boxes(
+                    self.text.flattened(),
+                    inherited_opacity,
+                    self.area,
+                    &mut boxes,
+                );
+                let reach = boxes.iter().copied().reduce(|a, b| a.union(&b))?;
+                Some((reach, boxes))
+            })
+            .as_ref()
+    }
+}
+
+fn text_content(text: &usvgr::Text) -> String {
+    text.chunks()
+        .iter()
+        .map(usvgr::TextChunk::text)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A box around every box [`glyph_boxes`] can give for `group`: the point box of each of its
+/// paths, transformed like their contours'.
+fn contour_reach(group: &usvgr::Group) -> Option<Bounds> {
+    group
+        .children()
+        .iter()
+        .filter_map(|node| match node {
+            usvgr::Node::Path(path) => (path.data().bounds())
+                .transform(path.abs_transform())
+                .map(Bounds::from),
+            usvgr::Node::Image(image) => Some(image.abs_bounding_box().into()),
+            usvgr::Node::Group(group) => contour_reach(group),
+            _ => None,
+        })
+        .reduce(|a, b| a.union(&b))
+}
+
+/// The boxes of the contours of the glyph outlines in a text's flattened group drawn at
+/// `opacity` and clipped to `area`.
+fn glyph_boxes(group: &usvgr::Group, opacity: f32, area: Bounds, ink: &mut Vec<Bounds>) {
+    use usvgr::tiny_skia_path::PathSegment;
+
+    let opacity = opacity * group.opacity().get();
+    for node in group.children() {
+        match node {
+            usvgr::Node::Path(path)
+                if path.visibility() == usvgr::Visibility::Visible
+                    && opacity * paint_opacity(path.fill(), path.stroke()) >= MIN_OPACITY =>
+            {
+                let transform = path.abs_transform();
+                let mut push = |points: &[usvgr::tiny_skia_path::Point]| {
+                    let rect = usvgr::tiny_skia_path::Rect::from_points(points)
+                        .and_then(|rect| rect.transform(transform));
+                    ink.extend(rect.and_then(|rect| Bounds::from(rect).intersect(&area)));
+                };
+                let mut contour = Vec::new();
+                for segment in path.data().segments() {
+                    match segment {
+                        PathSegment::MoveTo(point) => {
+                            if contour.len() > 1 {
+                                push(&contour);
+                            }
+                            contour.clear();
+                            contour.push(point);
+                        }
+                        PathSegment::LineTo(point) => contour.push(point),
+                        PathSegment::QuadTo(control, point) => contour.extend([control, point]),
+                        PathSegment::CubicTo(first, second, point) => {
+                            contour.extend([first, second, point]);
+                        }
+                        PathSegment::Close => {}
+                    }
+                }
+                if contour.len() > 1 {
+                    push(&contour);
+                }
+            }
+            usvgr::Node::Image(image) => {
+                ink.extend(Bounds::from(image.abs_bounding_box()).intersect(&area));
+            }
+            usvgr::Node::Group(group) => glyph_boxes(group, opacity, area, ink),
+            _ => {}
+        }
     }
 }
 
@@ -100,38 +221,40 @@ impl Checked<'_> {
         Some(self.name(self.layout.elements()[index].owner?))
     }
 
-    /// The visible texts with their content and the boxes of their glyphs left on the canvas
-    /// and inside their clip paths.
-    fn texts(&self) -> Vec<(usize, &str, Vec<Bounds>)> {
+    fn texts<'t>(&self, raw: &[(usize, &'t usvgr::Text)]) -> Vec<TextEntry<'t>> {
         let canvas = self.layout.canvas();
-        self.layout
-            .elements()
-            .iter()
-            .enumerate()
-            .filter_map(|(index, element)| {
-                let ElementKind::Text { content } = &element.kind else {
-                    return None;
-                };
+        let elements = self.layout.elements();
+        raw.iter()
+            .filter_map(|&(index, text)| {
                 self.visible[index]?;
-                let area = match element.clip {
+                let area = match elements[index].clip {
                     Some(clip) => clip.intersect(&canvas)?,
                     None => canvas,
                 };
-                let ink = element.ink.iter().filter_map(|g| g.intersect(&area));
-                Some((index, content.as_str(), ink.collect()))
+                let coarse = contour_reach(text.flattened())?.intersect(&area)?;
+                Some(TextEntry {
+                    index,
+                    text,
+                    area,
+                    coarse,
+                    ink: OnceCell::new(),
+                })
             })
             .collect()
     }
 
-    /// The visible boxes of the [solid](is_solid) parts of `root`, without the labels drawn
-    /// inside it.
-    fn solid_parts(&self, root: usize) -> Vec<Bounds> {
+    /// Appends the visible boxes of the [solid](is_solid) parts of `root`, without the labels
+    /// drawn inside it.
+    fn collect_solid_parts(&self, root: usize, out: &mut Vec<Bounds>) {
+        out.clear();
         let elements = self.layout.elements();
-        self.layout
-            .painted_parts(root)
-            .filter(|&part| is_solid(&elements[part]))
-            .filter_map(|part| self.visible[part])
-            .collect()
+        for part in self.layout.painted_parts(root) {
+            if is_solid(&elements[part])
+                && let Some(bounds) = self.visible[part]
+            {
+                out.push(bounds);
+            }
+        }
     }
 
     /// The element a label is pinned to or about.
@@ -156,32 +279,36 @@ impl Checked<'_> {
 
 /// The overlap of two sets of glyph boxes, `None` below [`MIN_OVERLAP`].
 fn ink_overlap(a: &[Bounds], b: &[Bounds]) -> Option<Bounds> {
-    a.iter()
-        .flat_map(|a| b.iter().filter_map(|b| a.intersect(b)))
-        .filter(|touch| touch.width > MIN_OVERLAP && touch.height > MIN_OVERLAP)
-        .reduce(|a, b| a.union(&b))
+    let mut overlap = None;
+    for a in a {
+        for b in b {
+            if let Some(touch) = a.intersect(b)
+                && touch.width > MIN_OVERLAP
+                && touch.height > MIN_OVERLAP
+            {
+                Bounds::union_into(&mut overlap, Some(touch));
+            }
+        }
+    }
+    overlap
 }
 
-fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
-    let texts = checked.texts();
-    let reach: Vec<Option<Bounds>> = texts
-        .iter()
-        .map(|(_, _, ink)| ink.iter().copied().reduce(|a, b| a.union(&b)))
-        .collect();
-    for (at, (first, first_text, first_ink)) in texts.iter().enumerate() {
-        for (offset, (second, second_text, second_ink)) in texts[at + 1..].iter().enumerate() {
-            let near = reach[at]
-                .zip(reach[at + 1 + offset])
-                .is_some_and(|(a, b)| a.intersect(&b).is_some());
-            if !near {
+fn text_over_text(checked: &Checked, texts: &[TextEntry<'_>], found: &mut Vec<Diagnostic>) {
+    for (at, first) in texts.iter().enumerate() {
+        for second in &texts[at + 1..] {
+            if first.coarse.intersect(&second.coarse).is_none() {
                 continue;
             }
-            if let Some(bounds) = ink_overlap(first_ink, second_ink) {
+            if let (Some((a_reach, a_ink)), Some((b_reach, b_ink))) =
+                (first.ink(checked.layout), second.ink(checked.layout))
+                && a_reach.intersect(b_reach).is_some()
+                && let Some(bounds) = ink_overlap(a_ink, b_ink)
+            {
                 found.push(Diagnostic::TextOverText {
-                    a: (*first_text).to_owned(),
-                    a_owner: checked.owner(*first),
-                    b: (*second_text).to_owned(),
-                    b_owner: checked.owner(*second),
+                    a: text_content(first.text),
+                    a_owner: checked.owner(first.index),
+                    b: text_content(second.text),
+                    b_owner: checked.owner(second.index),
                     bounds,
                 });
             }
@@ -190,50 +317,75 @@ fn text_over_text(checked: &Checked, found: &mut Vec<Diagnostic>) {
 }
 
 fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
-    let layout = checked.layout;
-    let elements = layout.elements();
-    let is_label = |index: usize| matches!(elements[index].kind, ElementKind::Label { .. });
-    for label in (0..elements.len()).filter(|&i| is_label(i)) {
-        let Some(body) = checked.visible[label] else {
+    let elements = checked.layout.elements();
+    let is_label = |i: usize| matches!(elements[i].kind, ElementKind::Label { .. });
+
+    let mut in_label = vec![false; elements.len()];
+    let (mut labels, mut named) = (Vec::new(), Vec::new());
+    for (i, element) in elements.iter().enumerate() {
+        if let Some(p) = element.parent {
+            in_label[i] = in_label[p] || is_label(p);
+        }
+        let Some(bounds) = checked.visible[i] else {
             continue;
         };
-        let own = checked.solid_parts(label);
+        if is_label(i) {
+            labels.push((i, bounds));
+            if element.name.is_some() {
+                named.push((i, bounds, true));
+            }
+        } else if element.name.is_some() && !in_label[i] {
+            named.push((i, bounds, false));
+        }
+    }
+    if labels.is_empty() {
+        return;
+    }
+
+    let (mut own, mut parts, mut common, mut xs, mut spans) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (label, body) in labels {
+        checked.collect_solid_parts(label, &mut own);
+        if own.is_empty() {
+            continue;
+        }
         let target = checked.target(label);
-        for (index, element) in elements.iter().enumerate() {
-            let Some(name) = &element.name else { continue };
-            let Some(element_bounds) = checked.visible[index] else {
+        for &(index, element_bounds, index_is_label) in &named {
+            let Some(bounds) = element_bounds
+                .intersect(&body)
+                .filter(|b| b.area() >= MIN_COVERED_AREA)
+            else {
                 continue;
             };
-            // Two labels are one fact, reported from the one painted later. An element inside
-            // a label is part of that label.
-            let subject = if is_label(index) {
-                index < label
-            } else {
-                !layout.ancestors(index).any(is_label)
-            };
-            let related = checked.nested(index, label)
+            // Two labels are one fact, reported from the one painted later.
+            if (index_is_label && index >= label)
+                || checked.nested(index, label)
                 || target.is_some_and(|t| checked.nested(index, t))
-                || checked
-                    .target(index)
-                    .is_some_and(|t| checked.nested(label, t));
-            if !subject || related {
+                || (index_is_label
+                    && checked
+                        .target(index)
+                        .is_some_and(|t| checked.nested(label, t)))
+            {
                 continue;
             }
-            let parts = checked.solid_parts(index);
-            let common: Vec<Bounds> = parts
-                .iter()
-                .flat_map(|part| own.iter().filter_map(|b| b.intersect(part)))
-                .collect();
-            let (under, total) = (union_area(&common), union_area(&parts));
-            if under < MIN_COVERED_AREA || under < MIN_COVERED * total {
+            checked.collect_solid_parts(index, &mut parts);
+            common.clear();
+            common.extend(
+                parts
+                    .iter()
+                    .flat_map(|part| own.iter().filter_map(|b| b.intersect(part))),
+            );
+            let under = union_area(&common, &mut xs, &mut spans);
+            if under < MIN_COVERED_AREA {
                 continue;
             }
-            let Some(bounds) = element_bounds.intersect(&body) else {
+            let total = union_area(&parts, &mut xs, &mut spans);
+            if under < MIN_COVERED * total {
                 continue;
-            };
+            }
             found.push(Diagnostic::LabelCovers {
                 label: checked.name(label),
-                element: name.to_string(),
+                element: checked.name(index),
                 covered: under / total,
                 label_on_top: label > index,
                 bounds,
@@ -244,28 +396,30 @@ fn label_covers(checked: &Checked, found: &mut Vec<Diagnostic>) {
 }
 
 /// The area of the union of `rects`, where they overlap counted once.
-fn union_area(rects: &[Bounds]) -> f32 {
-    let mut xs: Vec<f32> = rects.iter().flat_map(|r| [r.x, r.right()]).collect();
+fn union_area(rects: &[Bounds], xs: &mut Vec<f32>, spans: &mut Vec<(f32, f32)>) -> f32 {
+    xs.clear();
+    xs.extend(rects.iter().flat_map(|r| [r.x, r.right()]));
     xs.sort_by(f32::total_cmp);
     xs.dedup();
-    xs.windows(2)
-        .map(|strip| {
-            let (left, right) = (strip[0], strip[1]);
-            let mut spans: Vec<(f32, f32)> = rects
-                .iter()
-                .filter(|r| r.x <= left && r.right() >= right)
-                .map(|r| (r.y, r.bottom()))
-                .collect();
-            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut height = 0.;
-            let mut reached = f32::NEG_INFINITY;
-            for (top, bottom) in spans {
-                height += (bottom - top.max(reached)).max(0.);
-                reached = reached.max(bottom);
+    let mut area = 0.;
+    for strip in xs.windows(2) {
+        let (left, right) = (strip[0], strip[1]);
+        spans.clear();
+        for r in rects {
+            if r.x <= left && r.right() >= right {
+                spans.push((r.y, r.bottom()));
             }
-            height * (right - left)
-        })
-        .sum()
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut height = 0.;
+        let mut reached = f32::NEG_INFINITY;
+        for &(top, bottom) in spans.iter() {
+            height += (bottom - top.max(reached)).max(0.);
+            reached = reached.max(bottom);
+        }
+        area += height * (right - left);
+    }
+    area
 }
 
 /// An `about` label is as far from its target as its nearest visible part, a leader line
@@ -311,13 +465,27 @@ fn about_labels(checked: &Checked, found: &mut Vec<Diagnostic>) {
     }
 }
 
-fn text_in_zones(checked: &Checked, zones: &[Zone], found: &mut Vec<Diagnostic>) {
-    for (text, content, ink) in checked.texts() {
+fn text_in_zones(
+    checked: &Checked,
+    texts: &[TextEntry<'_>],
+    zones: &[Zone],
+    found: &mut Vec<Diagnostic>,
+) {
+    for entry in texts {
         for zone in zones {
-            if let Some(bounds) = ink_overlap(&ink, &[zone.bounds]) {
+            if entry.coarse.intersect(&zone.bounds).is_none() {
+                continue;
+            }
+            let Some((reach, ink)) = entry.ink(checked.layout) else {
+                continue;
+            };
+            if reach.intersect(&zone.bounds).is_none() {
+                continue;
+            }
+            if let Some(bounds) = ink_overlap(ink, &[zone.bounds]) {
                 found.push(Diagnostic::TextInZone {
-                    text: content.to_owned(),
-                    owner: checked.owner(text),
+                    text: text_content(entry.text),
+                    owner: checked.owner(entry.index),
                     zone: zone.name.clone(),
                     bounds,
                 });
@@ -337,7 +505,7 @@ mod tests {
         let tree = frame
             .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
             .unwrap();
-        check(&Layout::with_ink(&tree), zones)
+        check(&tree, zones).1
     }
 
     fn checked(frame: Svgr) -> Vec<String> {
@@ -425,7 +593,7 @@ mod tests {
             name: "webcam".into(),
             bounds: Bounds::new(150., 0., 40., 1080.),
         };
-        assert_eq!(check(&Layout::with_ink(&tree), &[zone]), vec![]);
+        assert_eq!(check(&tree, &[zone]).1, vec![]);
     }
 
     #[test]

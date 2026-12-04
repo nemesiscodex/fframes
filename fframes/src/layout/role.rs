@@ -3,40 +3,39 @@
 //! labels from the converted tree: `fframes:pin pstack chef Top 34 0.5 0 0`. Names are
 //! percent-escaped into one token that is safe in an XML attribute. `number_pins` appends a
 //! number to a pinned label's `id`. Ids typed by hand in this form are not supported.
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::{Edge, Pinned, Relation};
 
 pub(crate) const PIN: &str = "fframes:pin ";
-const EDGES: [Edge; 5] = [
-    Edge::Top,
-    Edge::Bottom,
-    Edge::Left,
-    Edge::Right,
-    Edge::Center,
-];
 
 /// Set once any label is built: until then no frame can hold one, and converting a frame does
 /// not look for them.
 pub(crate) static LABELS_USED: AtomicBool = AtomicBool::new(false);
 
-/// Percent-escapes everything but letters and digits.
-fn escape(text: &str) -> String {
-    let mut out = String::new();
+fn escape(text: &str) -> Cow<'_, str> {
+    if text.chars().all(char::is_alphanumeric) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_alphanumeric() {
             out.push(c);
         } else {
-            for byte in c.encode_utf8(&mut [0; 4]).bytes() {
-                let _ = write!(out, "%{byte:02X}");
+            for b in c.encode_utf8(&mut [0; 4]).bytes() {
+                let _ = write!(out, "%{b:02X}");
             }
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn unescape(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return Some(text.to_owned());
+    }
     let mut parts = text.split('%');
     let mut bytes = parts.next()?.as_bytes().to_vec();
     for part in parts {
@@ -60,36 +59,49 @@ pub(crate) fn encode(name: &str, relation: &Relation) -> String {
             gap,
             along,
             offset: (dx, dy),
-        }) => format!(
-            "{PIN}{name} {} {edge:?} {gap} {along} {dx} {dy}",
-            escape(target)
-        ),
+        }) => {
+            format!(
+                "{PIN}{name} {} {edge:?} {gap} {along} {dx} {dy}",
+                escape(target)
+            )
+        }
     }
 }
 
 /// The name and relation of the label whose wrapper has the `id`.
 pub(crate) fn decode(id: &str) -> Option<(String, Relation)> {
-    let fields: Vec<&str> = id.strip_prefix("fframes:")?.split(' ').collect();
-    let text = |i: usize| unescape(fields.get(i)?);
-    let number = |i: usize| fields.get(i)?.parse::<f32>().ok();
-    let relation = match (fields[0], fields.len()) {
-        ("label", 2) => Relation::Free,
-        ("about", 4) => Relation::About {
-            target: text(2)?,
-            within: number(3)?,
+    let mut fields = id.strip_prefix("fframes:")?.split(' ');
+    let (kind, name) = (fields.next()?, unescape(fields.next()?)?);
+    let num = |it: &mut std::str::Split<'_, char>| it.next()?.parse::<f32>().ok();
+    let relation = match kind {
+        "label" => Relation::Free,
+        "about" => Relation::About {
+            target: unescape(fields.next()?)?,
+            within: num(&mut fields)?,
         },
-        ("pin", 8 | 9) => Relation::Pinned(Pinned {
-            target: text(2)?,
-            edge: EDGES
-                .into_iter()
-                .find(|edge| format!("{edge:?}") == fields[3])?,
-            gap: number(4)?,
-            along: number(5)?,
-            offset: (number(6)?, number(7)?),
-        }),
+        "pin" => {
+            let target = unescape(fields.next()?)?;
+            let edge = match fields.next()? {
+                "Top" => Edge::Top,
+                "Bottom" => Edge::Bottom,
+                "Left" => Edge::Left,
+                "Right" => Edge::Right,
+                "Center" => Edge::Center,
+                _ => return None,
+            };
+            let pinned = Pinned {
+                target,
+                edge,
+                gap: num(&mut fields)?,
+                along: num(&mut fields)?,
+                offset: (num(&mut fields)?, num(&mut fields)?),
+            };
+            let _ = fields.next(); // optional wrapper number appended by `prepare_pins`
+            Relation::Pinned(pinned)
+        }
         _ => return None,
     };
-    Some((text(1)?, relation))
+    fields.next().is_none().then_some((name, relation))
 }
 
 #[cfg(test)]

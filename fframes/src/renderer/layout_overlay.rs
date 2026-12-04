@@ -6,28 +6,12 @@ use super::{FFramesRendererResult, RgbaFrame};
 use crate::layout::{Bounds, Mark, MarkKind, Marks};
 
 #[derive(Clone, Copy)]
-struct Colour {
-    paint: &'static str,
-    /// Text on `paint`.
-    ink: &'static str,
-}
+struct Colour(&'static str, &'static str); // (paint, ink on paint)
 
-const GREEN: Colour = Colour {
-    paint: "#22c55e",
-    ink: "#052e16",
-};
-const RED: Colour = Colour {
-    paint: "#ef4444",
-    ink: "#ffffff",
-};
-const BLUE: Colour = Colour {
-    paint: "#3b82f6",
-    ink: "#ffffff",
-};
-const AMBER: Colour = Colour {
-    paint: "#f59e0b",
-    ink: "#1c1917",
-};
+const GREEN: Colour = Colour("#22c55e", "#052e16");
+const RED: Colour = Colour("#ef4444", "#ffffff");
+const BLUE: Colour = Colour("#3b82f6", "#ffffff");
+const AMBER: Colour = Colour("#f59e0b", "#1c1917");
 
 const LEGEND: [(Colour, &str); 4] = [
     (GREEN, "label, no fact"),
@@ -87,7 +71,7 @@ pub fn draw_marks(
     font_family: &str,
 ) -> FFramesRendererResult<RgbaFrame> {
     draw_over(frame, canvas, fontdb, font_family, |pen| {
-        let mut svg = String::new();
+        let mut svg = String::with_capacity(marks.marks.len() * 192 + 1024);
         for mark in &marks.marks {
             shape(&mut svg, mark, pen);
         }
@@ -102,12 +86,12 @@ pub fn draw_marks(
                 b.width,
                 b.height,
                 3. * pen.unit,
-                tag.colour.paint,
+                tag.colour.0,
                 b.x + tag.padding,
                 b.y + tag.font * 1.08,
                 tag.font,
                 pen.family,
-                tag.colour.ink,
+                tag.colour.1,
                 b.width - 2. * tag.padding,
                 escape_xml(tag.text)
             );
@@ -117,11 +101,8 @@ pub fn draw_marks(
 }
 
 fn shape(svg: &mut String, mark: &Mark, pen: &Pen) {
-    let (colour, paint) = style(mark.kind);
-    let unit = pen.unit;
-    let colour = colour.paint;
-    let b = mark.bounds;
-    let line = LINE * unit;
+    let (Colour(colour, _), paint) = style(mark.kind);
+    let (unit, b, line) = (pen.unit, mark.bounds, LINE * pen.unit);
     let _ = match (mark.kind, paint) {
         (MarkKind::Link { from, to }, _) => write!(
             svg,
@@ -140,15 +121,16 @@ fn shape(svg: &mut String, mark: &Mark, pen: &Pen) {
             b.x, b.y, b.width, b.height
         ),
         (_, Paint::Outline | Paint::Dashed) => {
-            let dash = match paint {
-                Paint::Dashed => format!(r#" stroke-dasharray="{} {}""#, 9. * unit, 6. * unit),
-                _ => String::new(),
-            };
-            write!(
+            let _ = write!(
                 svg,
-                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{colour}" stroke-width="{line}"{dash} />"#,
+                r#"<rect x="{}" y="{}" width="{}" height="{}" fill="none" stroke="{colour}" stroke-width="{line}""#,
                 b.x, b.y, b.width, b.height
-            )
+            );
+            if matches!(paint, Paint::Dashed) {
+                let _ = write!(svg, r#" stroke-dasharray="{} {}""#, 9. * unit, 6. * unit);
+            }
+            svg.push_str(" />");
+            Ok(())
         }
     };
 }
@@ -174,7 +156,8 @@ fn tags(marks: &Marks, canvas: Bounds, legend: Bounds, unit: f32) -> Vec<Tag<'_>
         .collect();
     order.sort_by_key(|(mark, _)| priority(mark.kind));
 
-    let mut placed: Vec<Tag> = Vec::new();
+    let mut placed: Vec<Tag> = Vec::with_capacity(order.len());
+    let mut taken: Vec<Bounds> = Vec::with_capacity(order.len());
     for (mark, text) in order {
         let optional = mark.kind == MarkKind::Clear;
         let font = if optional { SMALL_FONT } else { FONT } * unit;
@@ -183,9 +166,8 @@ fn tags(marks: &Marks, canvas: Bounds, legend: Bounds, unit: f32) -> Vec<Tag<'_>
             text.chars().count() as f32 * font * CHAR_WIDTH + 2. * padding,
             font * 1.45,
         );
-        let taken: Vec<Bounds> = placed.iter().map(|tag| tag.bounds).collect();
         let rings = if optional { 1 } else { RINGS };
-        let spots = spots(
+        let Some(at) = pick_spot(
             mark.bounds,
             size,
             free,
@@ -193,27 +175,11 @@ fn tags(marks: &Marks, canvas: Bounds, legend: Bounds, unit: f32) -> Vec<Tag<'_>
             &taken,
             rings,
             GAP * unit,
-        );
-        let cost = |at: &Bounds| {
-            let hits_tag = taken.iter().any(|tag| tag.intersect(at).is_some());
-            let covered: f32 = marks
-                .keep_clear
-                .iter()
-                .filter_map(|keep| keep.intersect(at))
-                .map(|common| common.area())
-                .sum();
-            (hits_tag, mark.bounds.intersect(at).is_some(), covered)
-        };
-        let clear = spots.iter().find(|at| cost(at) == (false, false, 0.));
-        let least = || {
-            spots.iter().min_by(|a, b| {
-                let (a, b) = (cost(a), cost(b));
-                (a.0, a.1).cmp(&(b.0, b.1)).then(a.2.total_cmp(&b.2))
-            })
-        };
-        let Some(&at) = clear.or_else(|| if optional { None } else { least() }) else {
+            optional,
+        ) else {
             continue;
         };
+        taken.push(at);
         placed.push(Tag {
             bounds: at,
             text,
@@ -233,10 +199,12 @@ enum Side {
     Left,
 }
 
-/// Where a tag of `size` may go around `own`, best first: the sides with the most free room
-/// measured in tag sizes, nearest first, then further out by whole tags, `rings` deep. Each
-/// spot is moved inside `free`.
-fn spots(
+/// Picks the best spot around `own` for a tag of `size`: sides with the most free room in tag
+/// sizes, nearest first, then further out by whole tags up to `rings` deep. Returns the first
+/// completely clear spot immediately, otherwise the least-covering spot (or `None` when
+/// `optional`).
+#[allow(clippy::too_many_arguments)]
+fn pick_spot(
     own: Bounds,
     (width, height): (f32, f32),
     free: Bounds,
@@ -244,47 +212,71 @@ fn spots(
     taken: &[Bounds],
     rings: u8,
     gap: f32,
-) -> Vec<Bounds> {
-    let blocked: Vec<&Bounds> = keep_clear.iter().chain(taken).collect();
+    optional: bool,
+) -> Option<Bounds> {
     let mut sides = [Side::Top, Side::Bottom, Side::Right, Side::Left].map(|side| {
         let extent = match side {
             Side::Top | Side::Bottom => height,
             Side::Left | Side::Right => width,
         };
-        (side, room(&own, side, &free, &blocked) / extent)
+        (side, room(&own, side, &free, keep_clear, taken) / extent)
     });
     sides.sort_by(|a, b| b.1.total_cmp(&a.1));
 
-    let mut spots = Vec::new();
+    let mut best: Option<((bool, bool, f32), Bounds)> = None;
+    let along_x = [own.x, own.center().0 - width / 2., own.right() - width];
+    let along_y = [own.center().1 - height / 2., own.y, own.bottom() - height];
     for (side, _) in sides {
         for ring in 0..rings {
             let ring = f32::from(ring);
             let out_y = gap + ring * (height + gap);
             let out_x = gap + ring * (width + gap);
-            let along_x = [own.x, own.center().0 - width / 2., own.right() - width];
-            let along_y = [own.center().1 - height / 2., own.y, own.bottom() - height];
-            let at = match side {
+            let candidates = match side {
                 Side::Top => along_x.map(|x| (x, own.y - out_y - height)),
                 Side::Bottom => along_x.map(|x| (x, own.bottom() + out_y)),
                 Side::Left => along_y.map(|y| (own.x - out_x - width, y)),
                 Side::Right => along_y.map(|y| (own.right() + out_x, y)),
             };
-            spots.extend(at.into_iter().map(|(x, y)| {
-                Bounds::new(
+            for (x, y) in candidates {
+                let at = Bounds::new(
                     x.min(free.right() - width).max(free.x),
                     y.min(free.bottom() - height).max(free.y),
                     width,
                     height,
-                )
-            }));
+                );
+                let hits_tag = taken.iter().any(|tag| tag.intersect(&at).is_some());
+                let hits_own = own.intersect(&at).is_some();
+                if optional && (hits_tag || hits_own) {
+                    continue;
+                }
+                let covered: f32 = keep_clear
+                    .iter()
+                    .filter_map(|keep| keep.intersect(&at))
+                    .map(|common| common.area())
+                    .sum();
+                let cost = (hits_tag, hits_own, covered);
+                if cost == (false, false, 0.) {
+                    return Some(at);
+                }
+                if !optional
+                    && best.is_none_or(|(b, _)| {
+                        (cost.0, cost.1)
+                            .cmp(&(b.0, b.1))
+                            .then_with(|| cost.2.total_cmp(&b.2))
+                            .is_lt()
+                    })
+                {
+                    best = Some((cost, at));
+                }
+            }
         }
     }
-    spots
+    best.map(|(_, at)| at)
 }
 
 /// The free distance from `own` towards `side`: to the nearest blocked box across from it,
 /// or to the edge of `free`.
-fn room(own: &Bounds, side: Side, free: &Bounds, blocked: &[&Bounds]) -> f32 {
+fn room(own: &Bounds, side: Side, free: &Bounds, keep_clear: &[Bounds], taken: &[Bounds]) -> f32 {
     let edge = match side {
         Side::Top => own.y - free.y,
         Side::Bottom => free.bottom() - own.bottom(),
@@ -301,10 +293,11 @@ fn room(own: &Bounds, side: Side, free: &Bounds, blocked: &[&Bounds]) -> f32 {
         Side::Left => own.x - b.right(),
         Side::Right => b.x - own.right(),
     };
-    blocked
+    keep_clear
         .iter()
+        .chain(taken)
         .filter(|b| across(b))
-        .map(|b| distance(b))
+        .map(distance)
         .filter(|&d| d >= 0.)
         .fold(edge, f32::min)
 }
@@ -332,7 +325,7 @@ fn legend(svg: &mut String, canvas: Bounds, pen: &Pen) -> Bounds {
             r##"<rect x="{x}" y="{}" width="{font}" height="{font}" rx="{}" fill="{}" /><text x="{}" y="{baseline}" font-size="{font}" font-family="{}" fill="#ffffff">{meaning}</text>"##,
             strip.y + (strip.height - font) / 2.,
             2. * unit,
-            colour.paint,
+            colour.0,
             x + font * 1.4,
             pen.family,
         );
@@ -345,7 +338,7 @@ fn legend(svg: &mut String, canvas: Bounds, pen: &Pen) -> Bounds {
 mod tests {
     use super::*;
     use crate::layout::tests::dm_sans;
-    use crate::layout::{Layout, check, marks};
+    use crate::layout::{check, marks};
     use crate::{Edge, Svgr, label, svgr};
 
     fn card(x: f32, y: f32, text: &str) -> Svgr<'_> {
@@ -376,8 +369,8 @@ mod tests {
         let tree = frame
             .into_svg_tree(&options, &mut usvgr::Cache::default(), &fontdb)
             .unwrap();
-        let layout = Layout::with_ink(&tree);
-        let marks = marks(&layout, &[], &check(&layout, &[]));
+        let (layout, found) = check(&tree, &[]);
+        let marks = marks(&layout, &[], &found);
         let canvas = layout.canvas();
         let pen = Pen {
             unit: 1.,

@@ -25,9 +25,14 @@ impl<'a> Svgr<'a> {
             usvgr::Tree::from_nested_svgtree_with_cache(&svgr.svg_tree, opt, cache, fontdb)
                 .map_err(FFramesError::ParserError)
         };
-        let pinned = crate::layout::number_pins(&mut self.svg_tree.nodes);
+        let Some(prepared) = crate::layout::prepare_pins(&mut self.svg_tree.nodes) else {
+            return convert(&self);
+        };
+        let stash = prepared.prune(&mut self.svg_tree.nodes);
+        let pruned = !stash.is_empty();
         let tree = convert(&self)?;
-        if pinned && crate::layout::place_pins(&tree, &mut self.svg_tree.nodes) {
+        stash.restore(&mut self.svg_tree.nodes);
+        if crate::layout::place_pins(&tree, &mut self.svg_tree.nodes) || pruned {
             convert(&self)
         } else {
             Ok(tree)

@@ -4,7 +4,7 @@
 //! Known limit: a label pinned to a target inside another pinned label is placed as if the
 //! clip paths inside that label moved with it, and they are not applied: a target such a clip
 //! hides still gets its label.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 
 use usvgr::svgtree::{
@@ -23,7 +23,7 @@ enum Action {
     Hide,
 }
 
-/// The action for each pinned label, by the `id` of its wrapper. [`number_pins`] gives each
+/// The action for each pinned label, by the `id` of its wrapper. [`prepare_pins`] gives each
 /// wrapper of a frame its own `id` before the first conversion.
 type Plan = HashMap<Box<str>, Action>;
 
@@ -34,64 +34,241 @@ struct Wrapper {
     abs_transform: usvgr::Transform,
 }
 
-/// Calls `f` with each `<g>` of a compile-time tree whose `id` is a pinned label, and the id.
-fn each_pinned_wrapper(
+/// Visits every `<g>` whose `id` is a pinned label, passing the node and its `id` attr.
+fn each_pin(
     nodes: &mut [Option<NestedNodeData<'_>>],
-    f: &mut dyn FnMut(&mut NestedNodeData<'_>, &str),
+    f: &mut impl FnMut(&mut NestedNodeData<'_>, usize),
 ) {
     for node in nodes.iter_mut().flatten() {
         // `svgr!` gives a static hash only to markup without `{}`, so no label.
         if node.static_hash.is_some() {
             continue;
         }
-        let id = node.attrs.iter().find_map(|attr| match &attr.value {
-            SvgAttributeValue::StringStorage(id)
-                if attr.name == AId::Id && id.starts_with(role::PIN) =>
-            {
-                Some(id.as_str().to_owned())
-            }
-            _ => None,
-        });
         if node.kind == (NestedNodeKind::Element { tag_name: EId::G })
-            && let Some(id) = id
+            && let Some(id_idx) = node.attrs.iter().position(|a| {
+                a.name == AId::Id
+                    && matches!(&a.value, SvgAttributeValue::StringStorage(s) if s.starts_with(role::PIN))
+            })
         {
-            f(node, &id);
+            f(node, id_idx);
         }
-        each_pinned_wrapper(&mut node.children, f);
+        each_pin(&mut node.children, f);
     }
 }
 
-/// Numbers the pinned labels of a compile-time tree in document order, so that a wrapper
-/// keeps its own `id` when the converter drops a copy of it. `false` when there is none,
-/// and the frame converts once.
-pub(crate) fn number_pins(nodes: &mut [Option<NestedNodeData<'_>>]) -> bool {
-    if !role::LABELS_USED.load(Ordering::Relaxed) {
-        return false;
+/// Pinned labels numbered in a frame, ready to prune unrelated subtrees for the measurement pass.
+pub(crate) struct PreparedPins(HashSet<String>);
+
+/// Subtrees detached for the measurement pass and restored before the real conversion.
+pub(crate) struct Stash<'a>(Vec<StashOp<'a>>);
+
+enum StashOp<'a> {
+    Enter(usize),
+    Take(usize, NestedNodeData<'a>),
+    Leave,
+}
+
+impl<'a> Stash<'a> {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
     }
-    let mut next = 0;
-    each_pinned_wrapper(nodes, &mut |node, id| {
-        if let Some(attr) = node.attrs.iter_mut().find(|attr| attr.name == AId::Id) {
-            attr.value = format!("{id} {next}").into();
+
+    pub(crate) fn restore(self, nodes: &mut [Option<NestedNodeData<'a>>]) {
+        if !self.0.is_empty() {
+            restore_into(nodes, &mut self.0.into_iter());
         }
-        next += 1;
+    }
+}
+
+fn restore_into<'a>(
+    nodes: &mut [Option<NestedNodeData<'a>>],
+    ops: &mut std::vec::IntoIter<StashOp<'a>>,
+) {
+    while let Some(op) = ops.next() {
+        match op {
+            StashOp::Enter(i) => restore_into(&mut nodes[i].as_mut().unwrap().children, ops),
+            StashOp::Take(i, node) => nodes[i] = Some(node),
+            StashOp::Leave => return,
+        }
+    }
+}
+
+/// Numbers pinned labels in document order and records their targets. `None` when there
+/// is none, so the frame converts once.
+pub(crate) fn prepare_pins(nodes: &mut [Option<NestedNodeData<'_>>]) -> Option<PreparedPins> {
+    if !role::LABELS_USED.load(Ordering::Relaxed) {
+        return None;
+    }
+    let (mut next, mut targets) = (0usize, HashSet::new());
+    each_pin(nodes, &mut |node, id_idx| {
+        if let SvgAttributeValue::StringStorage(id) = &node.attrs[id_idx].value {
+            if let Some((_, Relation::Pinned(pinned))) = role::decode(id.as_str()) {
+                targets.insert(pinned.target);
+            }
+            node.attrs[id_idx].value = format!("{} {next}", id.as_str()).into();
+            next += 1;
+        }
     });
-    next > 0
+    (next > 0).then_some(PreparedPins(targets))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prune {
+    Drop,
+    Keep,
+    Abort,
+}
+
+fn needs_full_tree(node: &NestedNodeData<'_>) -> bool {
+    let NestedNodeKind::Element { tag_name } = node.kind else {
+        return false;
+    };
+    let is_pct = |v: &SvgAttributeValue<'_>| match v {
+        SvgAttributeValue::Length(l) => l.unit == svgrtypes::LengthUnit::Percent,
+        SvgAttributeValue::StringStorage(s) => s.as_str().trim_end().ends_with('%'),
+        _ => false,
+    };
+    match tag_name {
+        EId::Use | EId::Style | EId::TextPath => true,
+        EId::Svg => {
+            let (mut w, mut h) = (false, false);
+            for a in &node.attrs {
+                match a.name {
+                    AId::ViewBox => return false,
+                    AId::Width if !is_pct(&a.value) => w = true,
+                    AId::Height if !is_pct(&a.value) => h = true,
+                    _ => {}
+                }
+            }
+            !(w && h)
+        }
+        EId::ClipPath => node.attrs.iter().any(|a| {
+            a.name == AId::ClipPathUnits
+                && !matches!(&a.value, SvgAttributeValue::StringStorage(s) if s.as_str() == "userSpaceOnUse")
+        }),
+        _ => false,
+    }
+}
+
+fn has_abort_tag(nodes: &[Option<NestedNodeData<'_>>]) -> bool {
+    nodes
+        .iter()
+        .flatten()
+        .any(|n| needs_full_tree(n) || has_abort_tag(&n.children))
+}
+
+fn keep_whole(tag: EId, node: &NestedNodeData<'_>, targets: &HashSet<String>) -> bool {
+    use EId::*;
+    matches!(
+        tag,
+        Defs | ClipPath
+            | Mask
+            | LinearGradient
+            | RadialGradient
+            | Pattern
+            | Marker
+            | Filter
+            | Symbol
+            | Switch
+    ) || node.attrs.iter().any(|a| match (a.name, &a.value) {
+        (AId::Mask | AId::Filter | AId::Style, _) => true,
+        (AId::Id, SvgAttributeValue::StringStorage(id)) => {
+            let id = id.as_str();
+            (tag == EId::G && id.starts_with(role::PIN))
+                || if id.starts_with("fframes:") {
+                    role::decode(id).is_some_and(|(name, _)| targets.contains(&name))
+                } else {
+                    targets.contains(id)
+                }
+        }
+        _ => false,
+    })
+}
+
+impl PreparedPins {
+    /// Temporarily detaches subtrees that cannot affect any pinned label or its target, so the
+    /// measurement pass only converts targets, pins, their ancestors and definitions. Aborts
+    /// when `<use>`, `<style>`, `<textPath>`, an unsized `<svg>` or an `objectBoundingBox`
+    /// `<clipPath>` exists, and keeps masked, filtered and styled subtrees whole.
+    pub(crate) fn prune<'a>(&self, nodes: &mut [Option<NestedNodeData<'a>>]) -> Stash<'a> {
+        let mut ops = Vec::new();
+        if prune_slice(nodes, &self.0, &mut ops) == Prune::Abort {
+            restore_into(nodes, &mut ops.into_iter());
+            return Stash(Vec::new());
+        }
+        Stash(ops)
+    }
+}
+
+fn prune_slice<'a>(
+    nodes: &mut [Option<NestedNodeData<'a>>],
+    targets: &HashSet<String>,
+    ops: &mut Vec<StashOp<'a>>,
+) -> Prune {
+    let (mut any_kept, mut to_drop) = (false, Vec::new());
+    for (i, slot) in nodes.iter_mut().enumerate() {
+        let Some(node) = slot.as_mut() else { continue };
+        let keep = match node.kind {
+            NestedNodeKind::Text(_) => Prune::Drop,
+            NestedNodeKind::Element { .. } if needs_full_tree(node) => Prune::Abort,
+            NestedNodeKind::Element { tag_name } if keep_whole(tag_name, node, targets) => {
+                if has_abort_tag(&node.children) {
+                    Prune::Abort
+                } else {
+                    Prune::Keep
+                }
+            }
+            NestedNodeKind::Element { .. } if node.children.is_empty() => Prune::Drop,
+            NestedNodeKind::Root | NestedNodeKind::Element { .. } => {
+                let mark = ops.len();
+                ops.push(StashOp::Enter(i));
+                let res = prune_slice(&mut node.children, targets, ops);
+                if ops.len() == mark + 1 {
+                    ops.pop();
+                } else {
+                    ops.push(StashOp::Leave);
+                }
+                res
+            }
+        };
+        match keep {
+            Prune::Abort => return Prune::Abort,
+            Prune::Keep => any_kept = true,
+            Prune::Drop => to_drop.push(i),
+        }
+    }
+    if !any_kept {
+        return Prune::Drop;
+    }
+    for i in to_drop {
+        if let Some(node) = nodes[i].take() {
+            ops.push(StashOp::Take(i, node));
+        }
+    }
+    Prune::Keep
 }
 
 /// Moves the numbered pinned labels of a compile-time tree to where its conversion `tree`
 /// says they go. `false` when there is nothing to move.
 pub(crate) fn place_pins(tree: &usvgr::Tree, nodes: &mut [Option<NestedNodeData<'_>>]) -> bool {
     let plan = plan(tree);
-    apply(&plan, nodes);
+    if !plan.is_empty() {
+        apply(&plan, nodes);
+    }
     !plan.is_empty()
 }
 
 fn apply(plan: &Plan, nodes: &mut [Option<NestedNodeData<'_>>]) {
-    each_pinned_wrapper(nodes, &mut |node, id| {
-        let Some(action) = plan.get(id) else { return };
+    each_pin(nodes, &mut |node, id_idx| {
+        let SvgAttributeValue::StringStorage(id) = &node.attrs[id_idx].value else {
+            return;
+        };
+        let Some(&action) = plan.get(id.as_str()) else {
+            return;
+        };
         let mut attrs = std::mem::take(&mut node.attrs).into_vec();
-        attrs.retain(|attr| attr.name != AId::Transform && attr.name != AId::Display);
-        attrs.push(match *action {
+        attrs.retain(|a| a.name != AId::Transform && a.name != AId::Display);
+        attrs.push(match action {
             Action::Move { x, y } => Attribute {
                 name: AId::Transform,
                 value: SvgAttributeValue::Transform(svgrtypes::Transform {
@@ -179,7 +356,7 @@ struct Pending<'l> {
 /// Where the pinned labels of a converted frame go. Problems go to the diagnostics collector.
 fn plan(tree: &usvgr::Tree) -> Plan {
     let mut wrappers = HashMap::new();
-    let layout = Layout::build(tree, false, &mut |index, node| {
+    let layout = Layout::build(tree, &mut |index, node| {
         if let usvgr::Node::Group(group) = node
             && group.id().starts_with(role::PIN)
         {
@@ -199,21 +376,15 @@ fn plan(tree: &usvgr::Tree) -> Plan {
             .unwrap_or_default()
             .to_owned()
     };
-    let pins: Vec<(usize, &Pinned)> = elements
-        .iter()
-        .enumerate()
-        .filter_map(|(index, element)| match &element.kind {
-            ElementKind::Label {
-                relation: Relation::Pinned(pinned),
-            } => Some((index, pinned)),
-            _ => None,
-        })
-        .collect();
-    let is_pin = |index: usize| pins.iter().any(|(pin, _)| *pin == index);
-
-    let mut actions: HashMap<usize, Action> = HashMap::new();
-    let mut pending = Vec::new();
-    for &(label, pinned) in &pins {
+    let mut actions: HashMap<usize, Action> = HashMap::with_capacity(wrappers.len());
+    let mut pending = Vec::with_capacity(wrappers.len());
+    for (label, element) in elements.iter().enumerate() {
+        let ElementKind::Label {
+            relation: Relation::Pinned(pinned),
+        } = &element.kind
+        else {
+            continue;
+        };
         let problem = match layout.find(&pinned.target) {
             Err(LookupError::Missing) => Some(Diagnostic::PinTargetMissing {
                 label: name(label),
@@ -234,7 +405,7 @@ fn plan(tree: &usvgr::Tree) -> Plan {
                 let mut after: Vec<usize> = std::iter::once(target)
                     .chain(layout.ancestors(target))
                     .chain(layout.ancestors(label))
-                    .filter(|&index| is_pin(index))
+                    .filter(|index| wrappers.contains_key(index))
                     .collect();
                 after.dedup();
                 pending.push(Pending {
@@ -614,5 +785,68 @@ mod tests {
                 .bounds,
             placed.get("pill").unwrap().bounds
         );
+    }
+
+    #[test]
+    fn pruned_measurement_restores_siblings_and_handles_use() {
+        let mut frame = svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+                <g id="scenery">
+                    <rect id="wall" x="0" y="0" width="1000" height="500" fill="#eee" />
+                    <circle cx="50" cy="50" r="20" fill="#ccc" />
+                </g>
+                <g transform="translate(300 200) scale(2)">
+                    <rect id="chef" x="10" y="20" width="50" height="40" fill="#000" />
+                </g>
+                {label("pill", pill()).pin_to("chef", Edge::Top, 10.)}
+            </svg>
+        );
+        let prepared = prepare_pins(&mut frame.svg_tree.nodes).unwrap();
+        let stash = prepared.prune(&mut frame.svg_tree.nodes);
+        assert!(!stash.is_empty(), "unrelated scenery should be pruned");
+        let pruned = Layout::from_tree(&convert(&frame));
+        assert_eq!(pruned.get("wall").unwrap_err(), LookupError::Missing);
+        stash.restore(&mut frame.svg_tree.nodes);
+
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+                <rect id="scenery" x="0" y="0" width="1000" height="500" fill="#eee" />
+                <g transform="translate(300 200) scale(2)">
+                    <rect id="chef" x="10" y="20" width="50" height="40" fill="#000" />
+                </g>
+                {label("pill", pill()).pin_to("chef", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert_box(&layout, "pill", Bounds::new(330., 210., 80., 20.));
+        assert_box(&layout, "scenery", Bounds::new(0., 0., 1000., 500.));
+
+        // `<use>` aborts pruning so referenced siblings outside `<defs>` stay intact.
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+                <rect id="shared" x="10" y="20" width="50" height="40" fill="#000" />
+                <g id="chef" transform="translate(300 200) scale(2)">
+                    <use href="#shared" />
+                </g>
+                {label("pill", pill()).pin_to("chef", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert_box(&layout, "pill", Bounds::new(330., 210., 80., 20.));
+
+        // A filter region follows its group's box, so a filtered group is measured whole: alone,
+        // the flat line would give it no height and no region.
+        let (layout, found) = resolve(svgr!(
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 1000" width="1000" height="1000">
+                <filter id="soft"><feGaussianBlur stdDeviation="2" /></filter>
+                <g filter="url(#soft)">
+                    <rect x="0" y="0" width="1000" height="500" fill="#eee" />
+                    <path id="chef" d="M300 600 L500 600" stroke="#000" stroke-width="4" />
+                </g>
+                {label("pill", pill()).pin_to("chef", Edge::Top, 10.)}
+            </svg>
+        ));
+        assert_eq!(found, vec![]);
+        assert!(layout.get("pill").is_ok());
     }
 }

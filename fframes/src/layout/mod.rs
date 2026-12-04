@@ -27,7 +27,7 @@ pub use index::*;
 #[cfg(feature = "cli")]
 pub(crate) use marks::*;
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
-pub(crate) use resolve::{number_pins, place_pins};
+pub(crate) use resolve::{place_pins, prepare_pins};
 
 use serde::Serialize;
 
@@ -236,6 +236,12 @@ impl Bounds {
         let right = self.right().max(other.right());
         let bottom = self.bottom().max(other.bottom());
         Bounds::new(left, top, right - left, bottom - top)
+    }
+
+    pub(crate) fn union_into(dst: &mut Option<Bounds>, src: Option<Bounds>) {
+        if let Some(src) = src {
+            *dst = Some(dst.map_or(src, |a| a.union(&src)));
+        }
     }
 
     pub fn translate(&self, dx: f32, dy: f32) -> Bounds {

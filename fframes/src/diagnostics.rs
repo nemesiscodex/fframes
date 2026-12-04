@@ -208,21 +208,28 @@ impl Diagnostic {
     }
 }
 
+struct At([f32; 4]);
+
+impl std::fmt::Display for At {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [x, y, w, h] = self.0;
+        write!(f, "x={x:.0} y={y:.0} w={w:.0} h={h:.0}")
+    }
+}
+
+struct OwnedText<'a>(&'a str, Option<&'a str>);
+
+impl std::fmt::Display for OwnedText<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.1 {
+            Some(owner) => write!(f, "text \"{}\" (in \"{owner}\")", self.0),
+            None => write!(f, "text \"{}\"", self.0),
+        }
+    }
+}
+
 impl std::fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let [x, y, w, h] = match self {
-            Diagnostic::TextClipped { bbox, .. } | Diagnostic::TextOffCanvas { bbox, .. } => *bbox,
-            Diagnostic::TextOverText { bounds, .. }
-            | Diagnostic::LabelCovers { bounds, .. }
-            | Diagnostic::TextInZone { bounds, .. } => bounds.to_array(),
-            _ => [0.; 4],
-        };
-        let at = format!("x={x:.0} y={y:.0} w={w:.0} h={h:.0}");
-        let text = |text: &str, owner: &Option<String>| match owner {
-            Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
-            None => format!("text \"{text}\""),
-        };
-
         match self {
             Diagnostic::MissingMedia { media, name } => {
                 write!(f, "{media:?} \"{name}\" is not in the media provider")
@@ -231,20 +238,18 @@ impl std::fmt::Display for Diagnostic {
             | Diagnostic::CaptionError { message }
             | Diagnostic::MissingGlyph { message }
             | Diagnostic::RendererWarning { message } => write!(f, "{message}"),
-            Diagnostic::TextClipped {
-                text: content,
-                owner,
-                ..
-            } => write!(
+            Diagnostic::TextClipped { text, bbox, owner } => write!(
                 f,
-                "{} is cut off by the canvas edge ({at})",
-                text(content, owner)
+                "{} is cut off by the canvas edge ({})",
+                OwnedText(text, owner.as_deref()),
+                At(*bbox)
             ),
-            Diagnostic::TextOffCanvas {
-                text: content,
-                owner,
-                ..
-            } => write!(f, "{} is outside the canvas ({at})", text(content, owner)),
+            Diagnostic::TextOffCanvas { text, bbox, owner } => write!(
+                f,
+                "{} is outside the canvas ({})",
+                OwnedText(text, owner.as_deref()),
+                At(*bbox)
+            ),
             Diagnostic::InvalidTransform { id } => {
                 write!(f, "node \"{id}\" has a NaN or infinite transform")
             }
@@ -274,21 +279,24 @@ impl std::fmt::Display for Diagnostic {
                 a_owner,
                 b,
                 b_owner,
-                ..
+                bounds,
             } => write!(
                 f,
-                "{} and {} overlap by glyph boxes ({at})",
-                text(a, a_owner),
-                text(b, b_owner)
+                "{} and {} overlap by glyph boxes ({})",
+                OwnedText(a, a_owner.as_deref()),
+                OwnedText(b, b_owner.as_deref()),
+                At(bounds.to_array())
             ),
             Diagnostic::LabelCovers {
                 label,
                 element,
                 covered,
                 label_on_top,
+                bounds,
                 ..
             } => {
                 let covered = covered * 100.;
+                let at = At(bounds.to_array());
                 if *label_on_top {
                     write!(
                         f,
@@ -318,14 +326,15 @@ impl std::fmt::Display for Diagnostic {
                 "label \"{label}\" is about \"{target}\", which is not on screen"
             ),
             Diagnostic::TextInZone {
-                text: content,
+                text,
                 owner,
                 zone,
-                ..
+                bounds,
             } => write!(
                 f,
-                "{} is in the zone \"{zone}\" by glyph boxes ({at})",
-                text(content, owner)
+                "{} is in the zone \"{zone}\" by glyph boxes ({})",
+                OwnedText(text, owner.as_deref()),
+                At(bounds.to_array())
             ),
         }
     }

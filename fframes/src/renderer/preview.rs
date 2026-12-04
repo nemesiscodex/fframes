@@ -499,9 +499,9 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
                     tree.size().height(),
                 ));
                 if let Some(zones) = batch.layout {
-                    let layout = Layout::with_ink(tree);
+                    let (layout, checks) = layout::check(tree, zones);
                     layout::name_text_owners(&layout, &mut found);
-                    found.extend(layout::check(&layout, zones));
+                    found.extend(checks);
                 }
             }
             (tree.map(&keep), found)

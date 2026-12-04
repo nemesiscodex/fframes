@@ -10,8 +10,14 @@ use super::{Bounds, MIN_OPACITY, Relation, role};
 #[derive(Debug, Clone)]
 pub struct Layout {
     elements: Vec<Element>,
-    by_name: HashMap<Box<str>, Vec<usize>>,
+    by_name: HashMap<Box<str>, NameSlot>,
     canvas: Bounds,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum NameSlot {
+    One(usize),
+    Many(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -39,10 +45,6 @@ pub struct Element {
     pub(crate) painted: bool,
     /// The box the clip paths of the groups above it leave.
     pub(crate) clip: Option<Bounds>,
-    /// The ink of a text: a box per contour of the glyph outlines it paints at 0.2 opacity or
-    /// more, after all transforms, a little larger than a curve (it holds the control
-    /// points). Empty for anything else, and without [`Layout::with_ink`].
-    pub(crate) ink: Vec<Bounds>,
 }
 
 impl Element {
@@ -78,9 +80,7 @@ impl Element {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ElementKind {
-    Text {
-        content: String,
-    },
+    Text,
     /// A path or a basic shape.
     Shape,
     Image,
@@ -104,24 +104,18 @@ pub enum LookupError {
 )]
 impl Layout {
     pub fn from_tree(tree: &usvgr::Tree) -> Self {
-        Self::build(tree, false, &mut |_, _| {})
-    }
-
-    /// [`Layout::from_tree`] with the [ink](Element::ink) of every text, for the checks.
-    pub(crate) fn with_ink(tree: &usvgr::Tree) -> Self {
-        Self::build(tree, true, &mut |_, _| {})
+        Self::build(tree, &mut |_, _| {})
     }
 
     /// [`Layout::from_tree`] that also calls `visit` with each element's index and node.
-    pub(crate) fn build(
-        tree: &usvgr::Tree,
-        ink: bool,
-        visit: &mut dyn FnMut(usize, &usvgr::Node),
+    pub(crate) fn build<'t>(
+        tree: &'t usvgr::Tree,
+        visit: &mut dyn FnMut(usize, &'t usvgr::Node),
     ) -> Self {
         let mut walk = Walk {
-            elements: Vec::new(),
+            elements: Vec::with_capacity(tree.root().children().len().max(64)),
+            by_name: HashMap::new(),
             canvas: tree.view_box().rect.to_rect().into(),
-            ink,
             visit,
         };
         walk.children(
@@ -134,16 +128,9 @@ impl Layout {
                 owner: None,
             },
         );
-
-        let mut by_name: HashMap<Box<str>, Vec<usize>> = HashMap::new();
-        for (index, element) in walk.elements.iter().enumerate() {
-            if let Some(name) = &element.name {
-                by_name.entry(name.clone()).or_default().push(index);
-            }
-        }
         Self {
             elements: walk.elements,
-            by_name,
+            by_name: walk.by_name,
             canvas: walk.canvas,
         }
     }
@@ -163,10 +150,10 @@ impl Layout {
     }
 
     pub(crate) fn find(&self, name: &str) -> Result<usize, LookupError> {
-        match self.by_name.get(name).map(Vec::as_slice) {
-            None | Some([]) => Err(LookupError::Missing),
-            Some([index]) => Ok(*index),
-            Some(all) => Err(LookupError::Ambiguous { count: all.len() }),
+        match self.by_name.get(name) {
+            None => Err(LookupError::Missing),
+            Some(&NameSlot::One(index)) => Ok(index),
+            Some(&NameSlot::Many(count)) => Err(LookupError::Ambiguous { count }),
         }
     }
 
@@ -191,6 +178,10 @@ impl Layout {
     }
 
     /// The groups above `index`, nearest first.
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        any(feature = "cli", feature = "compile-time-svgtree")
+    ))]
     pub(crate) fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
         std::iter::successors(self.elements[index].parent, |&i| self.elements[i].parent)
     }
@@ -205,11 +196,11 @@ struct Inherited {
     owner: Option<usize>,
 }
 
-struct Walk<'v> {
+struct Walk<'t, 'v> {
     elements: Vec<Element>,
+    by_name: HashMap<Box<str>, NameSlot>,
     canvas: Bounds,
-    ink: bool,
-    visit: &'v mut dyn FnMut(usize, &usvgr::Node),
+    visit: &'v mut dyn FnMut(usize, &'t usvgr::Node),
 }
 
 fn has_geometry(bounds: &Bounds) -> bool {
@@ -232,7 +223,7 @@ fn parts(elements: &[Element], index: usize) -> impl Iterator<Item = usize> + '_
     })
 }
 
-fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
+pub(super) fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
     let fill = fill.map_or(0., |fill| fill.opacity().get());
     let stroke = stroke.map_or(0., |stroke| stroke.opacity().get());
     fill.max(stroke)
@@ -248,19 +239,40 @@ fn clip_box(transform: usvgr::Transform, clip: &usvgr::ClipPath) -> Option<Bound
     }
 }
 
-impl Walk<'_> {
-    fn children(&mut self, group: &usvgr::Group, inherited: &Inherited) {
+/// Accumulated leaf boxes for a group, split into parts above the group's opacity floor and
+/// all parts (fallback when every part is fainter).
+#[derive(Default, Clone, Copy)]
+struct GroupBoxes {
+    seen_bounds: Option<Bounds>,
+    seen_visible: Option<Bounds>,
+    all_bounds: Option<Bounds>,
+    all_visible: Option<Bounds>,
+}
+
+impl GroupBoxes {
+    fn merge(&mut self, other: Self) {
+        Bounds::union_into(&mut self.seen_bounds, other.seen_bounds);
+        Bounds::union_into(&mut self.seen_visible, other.seen_visible);
+        Bounds::union_into(&mut self.all_bounds, other.all_bounds);
+        Bounds::union_into(&mut self.all_visible, other.all_visible);
+    }
+}
+
+impl<'t> Walk<'t, '_> {
+    fn children(&mut self, group: &'t usvgr::Group, inherited: &Inherited) -> GroupBoxes {
+        let mut boxes = GroupBoxes::default();
         for node in group.children() {
-            self.node(node, inherited);
+            boxes.merge(self.node(node, inherited));
         }
+        boxes
     }
 
-    fn node(&mut self, node: &usvgr::Node, inherited: &Inherited) {
+    fn node(&mut self, node: &'t usvgr::Node, inherited: &Inherited) -> GroupBoxes {
         let index = self.elements.len();
         let id = node.id();
-        let mut name = (!id.is_empty()).then(|| Box::from(id));
+        let mut name: Option<Box<str>> = (!id.is_empty()).then(|| Box::from(id));
         let abs_transform = node.abs_transform();
-        let (kind, own_opacity, visible, bounds) = match node {
+        let (kind, own_opacity, own_fill, visible, bounds) = match node {
             usvgr::Node::Group(group) => {
                 let kind = match role::decode(id) {
                     Some((label, relation)) => {
@@ -269,48 +281,48 @@ impl Walk<'_> {
                     }
                     None => ElementKind::Group,
                 };
-                (kind, group.opacity().get(), true, None)
+                (kind, group.opacity().get(), 0., true, None)
             }
             usvgr::Node::Path(path) => leaf_path(path),
             usvgr::Node::FastShape(shape) => leaf_path(shape.path()),
             usvgr::Node::Image(image) => (
                 ElementKind::Image,
                 1.,
+                0.,
                 image.visibility() == usvgr::Visibility::Visible,
                 Some(image.abs_bounding_box().into()),
             ),
             usvgr::Node::Text(text) => {
-                let shown = || {
-                    text.chunks()
-                        .iter()
-                        .flat_map(usvgr::TextChunk::spans)
-                        .filter(|span| span.visibility() == usvgr::Visibility::Visible)
-                };
-                let opacity = shown()
-                    .map(|span| paint_opacity(span.fill(), span.stroke()))
-                    .fold(0., f32::max);
-                let visible = shown().next().is_some();
-                let content = text
-                    .chunks()
-                    .iter()
-                    .map(usvgr::TextChunk::text)
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                let (mut opacity, mut visible) = (0.0_f32, false);
+                for span in text.chunks().iter().flat_map(usvgr::TextChunk::spans) {
+                    if span.visibility() == usvgr::Visibility::Visible {
+                        visible = true;
+                        opacity = opacity.max(paint_opacity(span.fill(), span.stroke()));
+                    }
+                }
                 (
-                    ElementKind::Text { content },
+                    ElementKind::Text,
                     opacity,
+                    0.,
                     visible,
                     Some(text.abs_bounding_box().into()),
                 )
             }
         };
+        if let Some(name) = &name {
+            self.by_name
+                .entry(name.clone())
+                .and_modify(|slot| {
+                    *slot = NameSlot::Many(match *slot {
+                        NameSlot::One(_) => 2,
+                        NameSlot::Many(n) => n + 1,
+                    });
+                })
+                .or_insert(NameSlot::One(index));
+        }
+        let is_label = matches!(kind, ElementKind::Label { .. });
+        let named = name.is_some();
         let opacity = inherited.opacity * own_opacity;
-        let fill = match node {
-            usvgr::Node::Path(path) => path.fill(),
-            usvgr::Node::FastShape(shape) => shape.path().fill(),
-            _ => None,
-        };
-        let fill_opacity = inherited.opacity * fill.map_or(0., |fill| fill.opacity().get());
         let finite = abs_transform.is_finite();
         let empty = Bounds::new(abs_transform.tx, abs_transform.ty, 0., 0.);
         self.elements.push(Element {
@@ -321,19 +333,11 @@ impl Walk<'_> {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
-            fill_opacity,
+            fill_opacity: inherited.opacity * own_fill,
             subtree_end: index + 1,
             masked: inherited.masked,
             painted: false,
             clip: inherited.clip,
-            ink: match node {
-                usvgr::Node::Text(text) if self.ink => {
-                    let mut ink = Vec::new();
-                    glyph_boxes(text.flattened(), inherited.opacity, &mut ink);
-                    ink
-                }
-                _ => Vec::new(),
-            },
         });
         (self.visit)(index, node);
 
@@ -341,30 +345,32 @@ impl Walk<'_> {
             let element = &mut self.elements[index];
             element.painted = finite && visible && opacity > 0. && has_geometry(&element.bounds);
             if element.painted {
-                let mut visible = element.bounds.intersect(&self.canvas);
+                let mut vis = element.bounds.intersect(&self.canvas);
                 if let Some(clip) = inherited.clip {
-                    visible = visible.and_then(|v| v.intersect(&clip));
+                    vis = vis.and_then(|v| v.intersect(&clip));
                 }
-                element.visible_bounds = visible;
+                element.visible_bounds = vis;
             }
-            return;
+            let seen = element.painted && opacity >= MIN_OPACITY * inherited.opacity;
+            return GroupBoxes {
+                seen_bounds: seen.then_some(element.bounds),
+                seen_visible: seen.then_some(element.visible_bounds).flatten(),
+                all_bounds: has_geometry(&element.bounds).then_some(element.bounds),
+                all_visible: element.visible_bounds,
+            };
         };
 
         let clip = match group.clip_path() {
-            Some(clip) => {
-                let own = clip_box(abs_transform, clip);
-                match (inherited.clip, own) {
-                    (Some(outer), Some(own)) => outer.intersect(&own),
-                    (None, own) => own,
-                    (Some(_), None) => None,
-                }
-                // A clip that leaves nothing hides everything below, like a zero-sized box.
-                .or(Some(Bounds::new(0., 0., 0., 0.)))
+            Some(clip) => match (inherited.clip, clip_box(abs_transform, clip)) {
+                (Some(outer), Some(own)) => outer.intersect(&own),
+                (None, own) => own,
+                (Some(_), None) => None,
             }
+            // A clip that leaves nothing hides everything below, like a zero-sized box.
+            .or(Some(Bounds::new(0., 0., 0., 0.))),
             None => inherited.clip,
         };
-        let named = self.elements[index].name.is_some();
-        self.children(
+        let mut boxes = self.children(
             group,
             &Inherited {
                 opacity,
@@ -376,81 +382,45 @@ impl Walk<'_> {
         );
 
         self.elements[index].subtree_end = self.elements.len();
-        let elements = &self.elements;
-        let all = || parts(elements, index).map(|part| &elements[part]);
-        let seen = |part: &&Element| part.painted && part.opacity >= MIN_OPACITY * opacity;
-        let union = |boxes: &mut dyn Iterator<Item = Bounds>| boxes.reduce(|a, b| a.union(&b));
-        let (bounds, visible) = if all().any(|part| seen(&part)) {
-            (
-                union(&mut all().filter(seen).map(|part| part.bounds)),
-                union(&mut all().filter(seen).filter_map(|part| part.visible_bounds)),
-            )
+        let (bounds, visible) = if boxes.seen_bounds.is_some() {
+            (boxes.seen_bounds, boxes.seen_visible)
         } else {
-            (
-                union(&mut all().map(|part| part.bounds).filter(has_geometry)),
-                union(&mut all().filter_map(|part| part.visible_bounds)),
-            )
+            (boxes.all_bounds, boxes.all_visible)
         };
         let element = &mut self.elements[index];
         if finite {
             element.bounds = bounds.unwrap_or(element.bounds);
             element.visible_bounds = visible.filter(|_| opacity > 0.);
         }
-    }
-}
 
-/// The boxes of the contours of the glyph outlines in a text's flattened group drawn at
-/// `opacity`, see [`Element::ink`].
-fn glyph_boxes(group: &usvgr::Group, opacity: f32, ink: &mut Vec<Bounds>) {
-    use usvgr::tiny_skia_path::PathSegment;
-
-    let opacity = opacity * group.opacity().get();
-    for node in group.children() {
-        match node {
-            usvgr::Node::Path(path)
-                if path.visibility() == usvgr::Visibility::Visible
-                    && opacity * paint_opacity(path.fill(), path.stroke()) >= MIN_OPACITY =>
-            {
-                let transform = path.abs_transform();
-                let mut push = |points: &[usvgr::tiny_skia_path::Point]| {
-                    let rect = usvgr::tiny_skia_path::Rect::from_points(points)
-                        .and_then(|rect| rect.transform(transform))
-                        .map(Bounds::from);
-                    ink.extend(rect);
-                };
-                let mut contour = Vec::new();
-                for segment in path.data().segments() {
-                    match segment {
-                        PathSegment::MoveTo(point) => {
-                            if contour.len() > 1 {
-                                push(&contour);
-                            }
-                            contour.clear();
-                            contour.push(point);
-                        }
-                        PathSegment::LineTo(point) => contour.push(point),
-                        PathSegment::QuadTo(control, point) => contour.extend([control, point]),
-                        PathSegment::CubicTo(first, second, point) => {
-                            contour.extend([first, second, point]);
-                        }
-                        PathSegment::Close => {}
+        if is_label {
+            return GroupBoxes::default();
+        }
+        // Only a group with its own opacity < 1 changes the floor `MIN_OPACITY * opacity`
+        // seen by its parent; rescan its parts once when it can still contribute.
+        if own_opacity < 1. {
+            let floor = MIN_OPACITY * inherited.opacity;
+            boxes.seen_bounds = None;
+            boxes.seen_visible = None;
+            if opacity >= floor {
+                for part in parts(&self.elements, index) {
+                    let part = &self.elements[part];
+                    if part.painted && part.opacity >= floor {
+                        Bounds::union_into(&mut boxes.seen_bounds, Some(part.bounds));
+                        Bounds::union_into(&mut boxes.seen_visible, part.visible_bounds);
                     }
                 }
-                if contour.len() > 1 {
-                    push(&contour);
-                }
             }
-            usvgr::Node::Image(image) => ink.push(image.abs_bounding_box().into()),
-            usvgr::Node::Group(group) => glyph_boxes(group, opacity, ink),
-            _ => {}
         }
+        boxes
     }
 }
 
-fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, bool, Option<Bounds>) {
+fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, f32, bool, Option<Bounds>) {
     (
         ElementKind::Shape,
         paint_opacity(path.fill(), path.stroke()),
+        path.fill().map_or(0., |fill| fill.opacity().get()),
         path.visibility() == usvgr::Visibility::Visible,
         Some(path.abs_stroke_bounding_box().into()),
     )
