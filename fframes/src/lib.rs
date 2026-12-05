@@ -138,6 +138,7 @@ pub use renderer::*;
 
 // Methods that we are not pub use ::* should be declared here:
 pub mod animation;
+pub mod bounds;
 #[cfg(feature = "captions")]
 pub mod captions;
 pub mod diagnostics;

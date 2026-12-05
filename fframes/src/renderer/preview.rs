@@ -522,6 +522,13 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
             .to_string(&usvgr::WriteOptions::default()))
     }
 
+    /// Final on-screen boxes of every element in `frame`, in root `viewBox` units.
+    pub fn bounds(&mut self, frame: usize) -> FFramesRendererResult<crate::bounds::FrameBounds> {
+        Ok(crate::bounds::FrameBounds::from_tree(
+            &self.svg_tree(frame)?,
+        ))
+    }
+
     /// Renders a frame to pixels, over the video's `BACKGROUND_COLOR` exactly like the encoder.
     pub fn render(
         &mut self,
