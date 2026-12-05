@@ -105,13 +105,17 @@ pub struct ElementBounds {
     bounds: Bounds,
     visible_bounds: Option<Bounds>,
     opacity: f32,
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) parent: Option<usize>,
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
-    pub(crate) subtree_end: usize,
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) owner: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) masked: bool,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) painted: bool,
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) subtree_end: usize,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) clip: Option<Bounds>,
 }
 
@@ -186,13 +190,20 @@ pub(crate) struct MappedId {
 impl FrameBounds {
     /// Walks `tree` once and collects every element's bounds.
     pub fn from_tree(tree: &usvgr::Tree) -> Self {
+        Self::build(tree, &mut |_, _| {})
+    }
+
+    pub(crate) fn build<'t>(
+        tree: &'t usvgr::Tree,
+        visit: &mut dyn FnMut(usize, &'t usvgr::Node),
+    ) -> Self {
         Self::build_with(
             tree,
             &|id| MappedId {
                 name: (!id.is_empty()).then(|| Box::from(id)),
                 exclude_from_parent: false,
             },
-            &mut |_, _| {},
+            visit,
         )
     }
 
@@ -215,8 +226,12 @@ impl FrameBounds {
             &Inherited {
                 opacity: 1.,
                 clip: None,
-                #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+                #[cfg(not(target_arch = "wasm32"))]
                 parent: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                owner: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                masked: false,
             },
         );
         Self {
@@ -291,8 +306,12 @@ impl FrameBounds {
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
-    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     parent: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    masked: bool,
 }
 
 struct Walk<'t, 'v> {
@@ -324,7 +343,7 @@ fn has_geometry(bounds: &Bounds) -> bool {
     bounds.width > 0. || bounds.height > 0.
 }
 
-fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
+pub(crate) fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
     let fill = fill.map_or(0., |fill| fill.opacity().get());
     let stroke = stroke.map_or(0., |stroke| stroke.opacity().get());
     fill.max(stroke)
@@ -363,6 +382,7 @@ impl<'t> Walk<'t, '_> {
             name,
             exclude_from_parent,
         } = (self.map_id)(node.id());
+        let named = name.is_some();
         let abs_transform = node.abs_transform();
         let (kind, own_opacity, visible, bounds) = match node {
             usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
@@ -412,13 +432,17 @@ impl<'t> Walk<'t, '_> {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
             parent: inherited.parent,
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
-            subtree_end: index + 1,
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: inherited.owner,
+            #[cfg(not(target_arch = "wasm32"))]
+            masked: inherited.masked,
+            #[cfg(not(target_arch = "wasm32"))]
             painted: false,
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
+            subtree_end: index + 1,
+            #[cfg(not(target_arch = "wasm32"))]
             clip: inherited.clip,
         });
         (self.visit)(index, node);
@@ -426,7 +450,7 @@ impl<'t> Walk<'t, '_> {
         let usvgr::Node::Group(group) = node else {
             let element = &mut self.elements[index];
             let painted = finite && visible && opacity > 0. && has_geometry(&element.bounds);
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
             {
                 element.painted = painted;
             }
@@ -463,9 +487,14 @@ impl<'t> Walk<'t, '_> {
         let child_inherited = Inherited {
             opacity,
             clip,
-            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            #[cfg(not(target_arch = "wasm32"))]
             parent: Some(index),
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: if named { Some(index) } else { inherited.owner },
+            #[cfg(not(target_arch = "wasm32"))]
+            masked: inherited.masked || group.mask().is_some(),
         };
+        let _ = named;
         let child_boxes = self.children(group, &child_inherited);
 
         let group_bounds = child_boxes
@@ -477,12 +506,12 @@ impl<'t> Walk<'t, '_> {
         } else {
             child_boxes.all_visible
         };
-        #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         let subtree_end = self.elements.len();
         let element = &mut self.elements[index];
         element.bounds = group_bounds;
         element.visible_bounds = group_visible;
-        #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         {
             element.subtree_end = subtree_end;
         }

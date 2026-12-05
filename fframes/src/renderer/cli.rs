@@ -22,7 +22,9 @@ use super::{
     fframes_logger::FFramesLoggerVariant,
     sheet,
 };
+use crate::bounds::Bounds;
 use crate::diagnostics::Severity;
+use crate::overlaps::{OverlapOptions, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -259,6 +261,13 @@ pub struct InspectArgs {
     /// appears, vanishes or jumps in front of another one instead of moving there.
     #[arg(long)]
     pub pops: bool,
+    /// Report overlapping text by glyph boxes (warnings).
+    #[arg(long)]
+    pub overlaps: bool,
+    /// Keep-out rectangle `x,y,w,h[:name]` in `viewBox` units; reports text entering it
+    /// (implies `--overlaps`). Repeatable.
+    #[arg(long, value_name = "X,Y,W,H[:NAME]", value_parser = parse_zone)]
+    pub zone: Vec<Zone>,
 }
 
 /// A rectangle in the video's pixels.
@@ -287,6 +296,28 @@ fn parse_region(value: &str) -> Result<Region, String> {
             "`{value}`: expected `x,y,width,height` with a positive width and height"
         )),
     }
+}
+
+fn parse_zone(value: &str) -> Result<Zone, String> {
+    let (coords, name) = match value.split_once(':') {
+        Some((coords, name)) if !name.trim().is_empty() => (coords, Some(name.trim().to_owned())),
+        Some(_) => return Err(format!("`{value}`: zone name after `:` cannot be empty")),
+        None => (value, None),
+    };
+    let region = parse_region(coords)?;
+    let bounds = Bounds::new(
+        region.x as f32,
+        region.y as f32,
+        region.width as f32,
+        region.height as f32,
+    );
+    let name = name.unwrap_or_else(|| {
+        format!(
+            "{:.0},{:.0} {:.0}x{:.0}",
+            bounds.x, bounds.y, bounds.width, bounds.height
+        )
+    });
+    Ok(Zone { name, bounds })
 }
 
 /// Larger frames do not fit into the GPU surfaces of the Skia backend.
@@ -1410,40 +1441,46 @@ fn inspect<'a, 'm: 'a, V: Video>(
     frames.dedup();
 
     let mut findings: Vec<Finding> = Vec::new();
-    previewer
-        .inspect_each(&frames, |report| {
-            let frame = report.frame;
-            for diagnostic in report.diagnostics {
-                if diagnostic.severity == Severity::Info && !args.info {
-                    continue;
-                }
-                match findings.iter_mut().find(|f| f.key == diagnostic.key) {
-                    Some(finding) => {
-                        finding.last_frame = frame;
-                        finding.last_seconds = report.seconds;
-                        finding.frames += 1;
-                        for scene in &report.scenes {
-                            if !finding.scenes.contains(scene) {
-                                finding.scenes.push(scene.clone());
-                            }
+    let record = |report: FrameReport| {
+        let frame = report.frame;
+        for diagnostic in report.diagnostics {
+            if diagnostic.severity == Severity::Info && !args.info {
+                continue;
+            }
+            match findings.iter_mut().find(|f| f.key == diagnostic.key) {
+                Some(finding) => {
+                    finding.last_frame = frame;
+                    finding.last_seconds = report.seconds;
+                    finding.frames += 1;
+                    for scene in &report.scenes {
+                        if !finding.scenes.contains(scene) {
+                            finding.scenes.push(scene.clone());
                         }
                     }
-                    None => findings.push(Finding {
-                        severity: diagnostic.severity,
-                        key: diagnostic.key,
-                        message: diagnostic.message,
-                        first_frame: frame,
-                        last_frame: frame,
-                        first_seconds: report.seconds,
-                        last_seconds: report.seconds,
-                        frames: 1,
-                        scenes: report.scenes.clone(),
-                    }),
                 }
+                None => findings.push(Finding {
+                    severity: diagnostic.severity,
+                    key: diagnostic.key,
+                    message: diagnostic.message,
+                    first_frame: frame,
+                    last_frame: frame,
+                    first_seconds: report.seconds,
+                    last_seconds: report.seconds,
+                    frames: 1,
+                    scenes: report.scenes.clone(),
+                }),
             }
-            Ok(())
-        })
-        .map_err(err)?;
+        }
+        Ok(())
+    };
+    if args.overlaps || !args.zone.is_empty() {
+        let options = OverlapOptions { zones: args.zone };
+        previewer
+            .inspect_each_with_overlaps(&frames, &options, record)
+            .map_err(err)?;
+    } else {
+        previewer.inspect_each(&frames, record).map_err(err)?;
+    }
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -1956,6 +1993,23 @@ mod tests {
             cli.command,
             Some(Command::Inspect(InspectArgs { pops: true, .. }))
         ));
+
+        let cli = Cli::<NoArgs>::try_parse_from([
+            "video",
+            "inspect",
+            "--overlaps",
+            "--zone",
+            "1400,700,520,380:webcam",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Inspect(InspectArgs {
+                overlaps: true,
+                ref zone,
+                ..
+            })) if zone.len() == 1 && zone[0].name == "webcam"
+        ));
     }
 
     #[test]
@@ -1965,5 +2019,18 @@ mod tests {
         assert!(parse_region("1,2,3").is_err());
         assert!(parse_region("1,2,0,4").is_err());
         assert!(parse_region("a,2,3,4").is_err());
+    }
+
+    #[test]
+    fn parses_zones() {
+        let named = parse_zone("10,20,300,400:webcam").unwrap();
+        assert_eq!(named.name, "webcam");
+        assert_eq!(named.bounds, Bounds::new(10., 20., 300., 400.));
+
+        let unnamed = parse_zone("10,20,300,400").unwrap();
+        assert_eq!(unnamed.name, "10,20 300x400");
+
+        assert!(parse_zone("10,20,300,400:").is_err());
+        assert!(parse_zone("10,20,0,400:bad").is_err());
     }
 }
