@@ -57,6 +57,25 @@ pub enum Diagnostic {
     EmptyFrame,
     /// `render_frame` panicked.
     Panic { message: String },
+    /// A pinned element's target is not in the frame, so the element is hidden.
+    PinTargetMissing {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        target: String,
+    },
+    /// Multiple elements share the `id` a pin targets, so the element is hidden.
+    PinTargetAmbiguous {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        target: String,
+        count: usize,
+    },
+    /// A pin targets itself, an ancestor/descendant, or forms a cycle with other pins.
+    PinCycle {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        target: String,
+    },
 }
 
 impl Diagnostic {
@@ -75,11 +94,14 @@ impl Diagnostic {
             | Diagnostic::CaptionError { .. }
             | Diagnostic::MissingMedia { .. }
             | Diagnostic::MissingGlyph { .. }
-            | Diagnostic::InvalidTransform { .. } => Severity::Error,
+            | Diagnostic::InvalidTransform { .. }
+            | Diagnostic::PinTargetAmbiguous { .. }
+            | Diagnostic::PinCycle { .. } => Severity::Error,
             Diagnostic::MissingFont { .. }
             | Diagnostic::TextClipped { .. }
             | Diagnostic::EmptyFrame
-            | Diagnostic::RendererWarning { .. } => Severity::Warning,
+            | Diagnostic::RendererWarning { .. }
+            | Diagnostic::PinTargetMissing { .. } => Severity::Warning,
             Diagnostic::TextOffCanvas { .. } => Severity::Info,
         }
     }
@@ -113,6 +135,27 @@ impl std::fmt::Display for Diagnostic {
             }
             Diagnostic::EmptyFrame => write!(f, "frame is empty"),
             Diagnostic::Panic { message } => write!(f, "render_frame panicked: {message}"),
+            Diagnostic::PinTargetMissing { id, target } => match id {
+                Some(id) => write!(f, "pinned element \"{id}\" target \"{target}\" is missing"),
+                None => write!(f, "pinned element target \"{target}\" is missing"),
+            },
+            Diagnostic::PinTargetAmbiguous { id, target, count } => match id {
+                Some(id) => write!(
+                    f,
+                    "pinned element \"{id}\" target \"{target}\" matches {count} elements"
+                ),
+                None => write!(
+                    f,
+                    "pinned element target \"{target}\" matches {count} elements"
+                ),
+            },
+            Diagnostic::PinCycle { id, target } => match id {
+                Some(id) => write!(
+                    f,
+                    "pinned element \"{id}\" forms a pin cycle with \"{target}\""
+                ),
+                None => write!(f, "pinned element forms a pin cycle with \"{target}\""),
+            },
         }
     }
 }
