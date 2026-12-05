@@ -443,7 +443,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     fn convert_each<T: Send>(
         &mut self,
         frames: &[usize],
-        batch: Batch,
+        batch: Batch<'_>,
         keep: impl Fn(usvgr::Tree) -> T + Sync,
         mut each: impl FnMut(
             usize,
@@ -471,6 +471,9 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
                     tree.size().width(),
                     tree.size().height(),
                 ));
+                if let Some(overlaps) = batch.overlaps {
+                    found.extend(crate::overlaps::check(tree, overlaps));
+                }
             }
             (tree.map(&keep), found)
         };
@@ -567,6 +570,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: false,
+            overlaps: None,
             threads: convert_threads(),
             schedule: Schedule::Ahead,
         };
@@ -605,6 +609,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: true,
+            overlaps: None,
             threads,
             schedule: Schedule::Ahead,
         };
@@ -625,7 +630,21 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     /// panics) without rasterizing it.
     pub fn inspect(&mut self, frame: usize) -> FFramesRendererResult<FrameReport> {
         let mut inspected = None;
-        self.inspect_on(&[frame], 1, |report| {
+        self.inspect_on(&[frame], 1, None, |report| {
+            inspected = Some(report);
+            Ok(())
+        })?;
+        Ok(inspected.expect("the frame is inspected or an error is returned"))
+    }
+
+    /// [`Self::inspect`] with overlap checks enabled, see [`crate::overlaps::check`].
+    pub fn inspect_with_overlaps(
+        &mut self,
+        frame: usize,
+        overlaps: &crate::overlaps::OverlapOptions,
+    ) -> FFramesRendererResult<FrameReport> {
+        let mut inspected = None;
+        self.inspect_on(&[frame], 1, Some(overlaps), |report| {
             inspected = Some(report);
             Ok(())
         })?;
@@ -639,18 +658,30 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         frames: &[usize],
         each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
-        self.inspect_on(frames, convert_threads(), each)
+        self.inspect_on(frames, convert_threads(), None, each)
+    }
+
+    /// [`Self::inspect_each`] with overlap checks enabled.
+    pub fn inspect_each_with_overlaps(
+        &mut self,
+        frames: &[usize],
+        overlaps: &crate::overlaps::OverlapOptions,
+        each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.inspect_on(frames, convert_threads(), Some(overlaps), each)
     }
 
     fn inspect_on(
         &mut self,
         frames: &[usize],
         threads: usize,
+        overlaps: Option<&crate::overlaps::OverlapOptions>,
         mut each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
         let batch = Batch {
             fast_shapes: false,
             inspect: true,
+            overlaps,
             threads,
             schedule: Schedule::Parts,
         };
@@ -771,11 +802,13 @@ pub(super) fn default_svgr_rasterizer() -> Option<Box<dyn crate::SvgrRasterizer 
 
 /// How [`Previewer::convert_each`] converts frames.
 #[derive(Clone, Copy)]
-struct Batch {
+struct Batch<'r> {
     /// See [`FrameRenderer::fast_shapes`].
     fast_shapes: bool,
     /// Report the problems found while converting and those of [`diagnostics::inspect_tree`].
     inspect: bool,
+    /// With `inspect`, also run [`crate::overlaps::check`].
+    overlaps: Option<&'r crate::overlaps::OverlapOptions>,
     threads: usize,
     schedule: Schedule,
 }
@@ -1155,7 +1188,7 @@ mod batch_tests {
         let mut previewer = Previewer::new(&video, &RenderOptions::default()).unwrap();
         let mut reports = Vec::new();
         previewer
-            .inspect_on(&FRAMES, 4, |report| {
+            .inspect_on(&FRAMES, 4, None, |report| {
                 reports.push(without_fonts(report));
                 Ok(())
             })
