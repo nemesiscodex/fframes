@@ -105,6 +105,14 @@ pub struct ElementBounds {
     bounds: Bounds,
     visible_bounds: Option<Bounds>,
     opacity: f32,
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) parent: Option<usize>,
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) subtree_end: usize,
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) painted: bool,
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) clip: Option<Bounds>,
 }
 
 impl ElementBounds {
@@ -169,19 +177,46 @@ pub struct FrameBounds {
     canvas: Bounds,
 }
 
+/// Result of mapping an SVG `id` during [`FrameBounds::build_with`].
+pub(crate) struct MappedId {
+    pub name: Option<Box<str>>,
+    pub exclude_from_parent: bool,
+}
+
 impl FrameBounds {
     /// Walks `tree` once and collects every element's bounds.
     pub fn from_tree(tree: &usvgr::Tree) -> Self {
+        Self::build_with(
+            tree,
+            &|id| MappedId {
+                name: (!id.is_empty()).then(|| Box::from(id)),
+                exclude_from_parent: false,
+            },
+            &mut |_, _| {},
+        )
+    }
+
+    /// Walks `tree` once, letting callers customize how SVG `id`s are indexed
+    /// and observe each node alongside its index.
+    pub(crate) fn build_with<'t>(
+        tree: &'t usvgr::Tree,
+        map_id: &dyn Fn(&str) -> MappedId,
+        visit: &mut dyn FnMut(usize, &'t usvgr::Node),
+    ) -> Self {
         let mut walk = Walk {
             elements: Vec::with_capacity(tree.root().children().len().max(64)),
             by_name: HashMap::new(),
             canvas: tree.view_box().rect.to_rect().into(),
+            map_id,
+            visit,
         };
         walk.children(
             tree.root(),
             &Inherited {
                 opacity: 1.,
                 clip: None,
+                #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+                parent: None,
             },
         );
         Self {
@@ -203,23 +238,69 @@ impl FrameBounds {
 
     /// Looks up the single element with SVG `id == name`.
     pub fn get(&self, name: &str) -> Result<&ElementBounds, LookupError> {
+        self.find(name).map(|index| &self.elements[index])
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Result<usize, LookupError> {
         match self.by_name.get(name) {
             None => Err(LookupError::Missing),
-            Some(&NameSlot::One(index)) => Ok(&self.elements[index]),
+            Some(&NameSlot::One(index)) => Ok(index),
             Some(&NameSlot::Many(count)) => Err(LookupError::Ambiguous { count }),
         }
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn is_within(&self, index: usize, ancestor: usize) -> bool {
+        (ancestor..self.elements[ancestor].subtree_end).contains(&index)
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn ancestors(&self, index: usize) -> impl Iterator<Item = usize> + '_ {
+        std::iter::successors(self.elements[index].parent, |&i| self.elements[i].parent)
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn painted_parts<'a>(
+        &'a self,
+        index: usize,
+        skip_group: impl Fn(usize) -> bool + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let mut skip_until = index;
+        (index..self.elements[index].subtree_end).filter(move |&at| {
+            let element = &self.elements[at];
+            if at < skip_until {
+                return false;
+            }
+            if at != index && element.kind == ElementKind::Group && skip_group(at) {
+                skip_until = element.subtree_end;
+                return false;
+            }
+            element.kind != ElementKind::Group && element.painted
+        })
+    }
+
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    pub(crate) fn is_shown(&self, index: usize, skip_group: impl Fn(usize) -> bool) -> bool {
+        self.painted_parts(index, skip_group).any(|part| {
+            let part = &self.elements[part];
+            part.opacity >= MIN_OPACITY && part.visible_bounds.is_some()
+        })
     }
 }
 
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
+    #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+    parent: Option<usize>,
 }
 
-struct Walk {
+struct Walk<'t, 'v> {
     elements: Vec<ElementBounds>,
     by_name: HashMap<Box<str>, NameSlot>,
     canvas: Bounds,
+    map_id: &'v dyn Fn(&str) -> MappedId,
+    visit: &'v mut dyn FnMut(usize, &'t usvgr::Node),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -267,8 +348,8 @@ fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, bool, Option<Bounds>) {
     )
 }
 
-impl Walk {
-    fn children(&mut self, group: &usvgr::Group, inherited: &Inherited) -> GroupBoxes {
+impl<'t> Walk<'t, '_> {
+    fn children(&mut self, group: &'t usvgr::Group, inherited: &Inherited) -> GroupBoxes {
         let mut boxes = GroupBoxes::default();
         for node in group.children() {
             boxes.merge(self.node(node, inherited));
@@ -276,10 +357,12 @@ impl Walk {
         boxes
     }
 
-    fn node(&mut self, node: &usvgr::Node, inherited: &Inherited) -> GroupBoxes {
+    fn node(&mut self, node: &'t usvgr::Node, inherited: &Inherited) -> GroupBoxes {
         let index = self.elements.len();
-        let id = node.id();
-        let name: Option<Box<str>> = (!id.is_empty()).then(|| Box::from(id));
+        let MappedId {
+            name,
+            exclude_from_parent,
+        } = (self.map_id)(node.id());
         let abs_transform = node.abs_transform();
         let (kind, own_opacity, visible, bounds) = match node {
             usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
@@ -329,11 +412,24 @@ impl Walk {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            parent: inherited.parent,
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            subtree_end: index + 1,
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            painted: false,
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            clip: inherited.clip,
         });
+        (self.visit)(index, node);
 
         let usvgr::Node::Group(group) = node else {
             let element = &mut self.elements[index];
             let painted = finite && visible && opacity > 0. && has_geometry(&element.bounds);
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            {
+                element.painted = painted;
+            }
             if painted {
                 let mut vis = element.bounds.intersect(&self.canvas);
                 if let Some(clip) = inherited.clip {
@@ -364,7 +460,12 @@ impl Walk {
             None => inherited.clip,
         };
 
-        let child_inherited = Inherited { opacity, clip };
+        let child_inherited = Inherited {
+            opacity,
+            clip,
+            #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+            parent: Some(index),
+        };
         let child_boxes = self.children(group, &child_inherited);
 
         let group_bounds = child_boxes
@@ -376,11 +477,19 @@ impl Walk {
         } else {
             child_boxes.all_visible
         };
+        #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+        let subtree_end = self.elements.len();
         let element = &mut self.elements[index];
         element.bounds = group_bounds;
         element.visible_bounds = group_visible;
+        #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+        {
+            element.subtree_end = subtree_end;
+        }
 
-        if own_opacity < MIN_OPACITY {
+        if exclude_from_parent {
+            GroupBoxes::default()
+        } else if own_opacity < MIN_OPACITY {
             GroupBoxes {
                 seen_bounds: None,
                 seen_visible: None,
