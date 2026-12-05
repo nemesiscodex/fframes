@@ -76,6 +76,16 @@ pub enum Diagnostic {
         zone: String,
         bounds: Bounds,
     },
+    /// A watched element overlaps another named element by solid part boxes
+    /// (`inspect --check-overlap`).
+    ElementOverlap {
+        element: String,
+        other: String,
+        covered: f32,
+        on_top: bool,
+        bounds: Bounds,
+        other_bounds: Bounds,
+    },
 }
 
 impl Diagnostic {
@@ -105,6 +115,9 @@ impl Diagnostic {
             Diagnostic::TextInZone {
                 text, owner, zone, ..
             } => format!("text_in_zone:{zone}:{}", owned(text, owner)),
+            Diagnostic::ElementOverlap { element, other, .. } => {
+                format!("element_overlap:{element}\0{other}")
+            }
             other => other.to_string(),
         }
     }
@@ -121,7 +134,8 @@ impl Diagnostic {
             | Diagnostic::EmptyFrame
             | Diagnostic::RendererWarning { .. }
             | Diagnostic::TextOverText { .. }
-            | Diagnostic::TextInZone { .. } => Severity::Warning,
+            | Diagnostic::TextInZone { .. }
+            | Diagnostic::ElementOverlap { .. } => Severity::Warning,
             Diagnostic::TextOffCanvas { .. } => Severity::Info,
         }
     }
@@ -192,6 +206,29 @@ impl std::fmt::Display for Diagnostic {
                     "{label} is in zone \"{zone}\" by glyph boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
                     bounds.x, bounds.y, bounds.width, bounds.height
                 )
+            }
+            Diagnostic::ElementOverlap {
+                element,
+                other,
+                covered,
+                on_top,
+                bounds,
+                ..
+            } => {
+                let pct = (covered * 100.).round();
+                if *on_top {
+                    write!(
+                        f,
+                        "element \"{element}\" covers {pct:.0}% of \"{other}\" by part boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
+                        bounds.x, bounds.y, bounds.width, bounds.height
+                    )
+                } else {
+                    write!(
+                        f,
+                        "element \"{element}\" overlaps {pct:.0}% of \"{other}\" by part boxes; \"{other}\" is drawn over it (x={:.0} y={:.0} w={:.0} h={:.0})",
+                        bounds.x, bounds.y, bounds.width, bounds.height
+                    )
+                }
             }
         }
     }
