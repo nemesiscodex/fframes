@@ -24,7 +24,7 @@ use super::{
 };
 use crate::bounds::Bounds;
 use crate::diagnostics::Severity;
-use crate::overlaps::{OverlapOptions, Zone};
+use crate::overlaps::{ElementCheck, OverlapOptions, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
@@ -249,6 +249,10 @@ pub struct InspectArgs {
     /// (implies `--overlaps`). Repeatable.
     #[arg(long, value_name = "X,Y,W,H[:NAME]", value_parser = parse_zone)]
     pub zone: Vec<Zone>,
+    /// Check what the named element `id` covers among other named elements (`id[:allow]`,
+    /// where `allow` is an optional target id it may overlap; implies `--overlaps`). Repeatable.
+    #[arg(long, value_name = "ID[:ALLOW]", value_parser = parse_element_check)]
+    pub check_overlap: Vec<ElementCheck>,
 }
 
 /// A rectangle in the video's pixels.
@@ -299,6 +303,25 @@ fn parse_zone(value: &str) -> Result<Zone, String> {
         )
     });
     Ok(Zone { name, bounds })
+}
+
+fn parse_element_check(value: &str) -> Result<ElementCheck, String> {
+    let (id, allow) = if let Some((id, allow)) = value.split_once(':') {
+        let (id, allow) = (id.trim(), allow.trim());
+        if id.is_empty() || allow.is_empty() {
+            return Err(format!(
+                "`{value}`: expected `id` or `id:allow` with non-empty ids"
+            ));
+        }
+        (id.to_owned(), Some(allow.to_owned()))
+    } else {
+        let id = value.trim();
+        if id.is_empty() {
+            return Err("`--check-overlap` id cannot be empty".to_owned());
+        }
+        (id.to_owned(), None)
+    };
+    Ok(ElementCheck { id, allow })
 }
 
 /// Larger frames do not fit into the GPU surfaces of the Skia backend.
@@ -1446,8 +1469,11 @@ fn inspect<'a, 'm: 'a, V: Video>(
         }
         Ok(())
     };
-    if args.overlaps || !args.zone.is_empty() {
-        let options = OverlapOptions { zones: args.zone };
+    if args.overlaps || !args.zone.is_empty() || !args.check_overlap.is_empty() {
+        let options = OverlapOptions {
+            zones: args.zone,
+            elements: args.check_overlap,
+        };
         previewer
             .inspect_each_with_overlaps(&frames, &options, record)
             .map_err(err)?;
@@ -2005,5 +2031,26 @@ mod tests {
 
         assert!(parse_zone("10,20,300,400:").is_err());
         assert!(parse_zone("10,20,0,400:bad").is_err());
+    }
+
+    #[test]
+    fn parses_element_checks() {
+        assert_eq!(
+            parse_element_check("pstack").unwrap(),
+            ElementCheck {
+                id: "pstack".into(),
+                allow: None,
+            }
+        );
+        assert_eq!(
+            parse_element_check("pstack:chef").unwrap(),
+            ElementCheck {
+                id: "pstack".into(),
+                allow: Some("chef".into()),
+            }
+        );
+        assert!(parse_element_check("").is_err());
+        assert!(parse_element_check("pstack:").is_err());
+        assert!(parse_element_check(":chef").is_err());
     }
 }
