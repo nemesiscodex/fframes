@@ -419,6 +419,55 @@ Use the same `FontQuery` values in the `<text>` attributes (`font-family`, `font
 `font-weight`) so what is measured is what is drawn. `font-weight` is a number from 1 to
 1000, written or as `{expr}`, or `normal`/`bold`; a number outside that range is ignored.
 
+### 5b. Pins: elements that follow other elements
+
+Pin a callout, label, badge or arrow to the element it belongs to instead of typing its screen
+position. It follows that element through transforms and camera moves:
+
+```rust
+use fframes::{Edge, pin};
+
+// Any element with an `id` is a target. Author the pinned content at 0,0.
+fframes::svgr!(<svg ...>
+    <g transform={camera}>
+        <g id="clock">{clock}</g>
+        <g id="chef">{chef}</g>
+        // Placed by hand; `inspect --overlaps` reports what it covers and how far it drifts.
+        {pin(note).id("note").about("chef")}
+    </g>
+    // At the root: the same size at every zoom, 24 units above the chef.
+    {pin(pill).id("pstack").to("chef", Edge::Top, 24.).along(0.35).offset(0., rise)}
+</svg>)
+```
+
+- `to(target, edge, gap)` puts the content's box (text measured from its font) `gap` units
+  outside `edge` (`Top`, `Bottom`, `Left`, `Right`, `Center`) of the target's box, centred;
+  `.along(0..1)` slides it along the edge, `.offset(dx, dy)` moves it after placing. `.id(..)`
+  names the wrapper `<g>` so other pins can target it and reports name it.
+- A pin at the root keeps its size while the camera zooms; one inside the camera layer scales
+  with it, the gap stays in screen units either way.
+- If no part of the target is on screen at 0.2 opacity or more, the pinned element is not
+  drawn. A missing or duplicated target id, or a cycle of pins, hides it too, and `inspect`
+  reports it.
+- `pin(card).about(target)` leaves a hand-placed element where it is but tells
+  `inspect --overlaps` what it is about (`.within(d)`, default 96 units).
+- Draw a callout's leader line inside the pinned content: an `about` element is as far from
+  its target as its nearest visible part, the leader included, and lines (stroke-only paths)
+  never cover anything.
+- Frames with pins convert twice (measure, then place); frames with only `about` elements
+  convert once. Pins require the `compile-time-svgtree` feature (the default `renderer`
+  feature of the examples); without it, and in the web editor, content is drawn where it was
+  authored.
+- `previewer.bounds(frame)?` gives every named element's final box
+  (`bounds.get("chef")?.visible_bounds()`).
+- `inspect --overlaps` reports facts, not verdicts: `element "pstack" covers 42% of "clock" by
+  part boxes`. Read each one and decide whether that part may be covered at that time; move or
+  re-pin the element when it may not. Every pinned and `about` element is checked against the
+  other named elements except its target; `--check-overlap id[:allow]` adds any other element.
+  The facts compare boxes, not painted pixels: the part boxes (texts, images, filled shapes) of
+  two elements, and glyph-contour boxes for text over text. While inspecting, a pin without
+  `.id(..)` is named `pin:<target>` (`about:<target>`, `#2` for the second in a frame).
+
 ### 6. Scenes (optional)
 
 Split a long video into `Scene` implementations and let the framework place them on the timeline.
@@ -785,6 +834,8 @@ See `examples/teej-podcast/src/main.rs`.
 | `svg TIME` | the frame as SVG after conversion |
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
+| `inspect --overlaps [--zone x,y,w,h[:name]] [--check-overlap id[:allow]]` | also reports overlap facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a pinned, `about` or checked element over another named element that is not its target (share of the element's part boxes, from 2%), `about` elements further than `within` from their target or shown without it, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
+| `frame TIMES --overlaps [--zone ...] [--check-overlap ...]` | the frames with the facts of `inspect --overlaps` drawn over them: checked elements green (no fact) or red (named in one), targets blue and dashed with a line from their element, overlaps filled red, zones amber; lists the same facts |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
 | `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
@@ -881,6 +932,7 @@ Look at the video without playing it (`R` = `cargo run --release -p my-video --`
 ```bash
 $R timeline                         # the structure is what you intended
 $R inspect                          # no errors or warnings in any frame
+$R inspect --overlaps               # what covers what, and when: is each one fine there?
 $R strip -n 12                      # overall flow; `strip Intro -n 8` for one scene
 $R frame Intro@end,Outro@50%        # full size details, check text stays inside its boxes
 $R audio analyze --waveform w.png   # levels, silence, cue positions
