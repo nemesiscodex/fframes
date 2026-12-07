@@ -52,6 +52,10 @@ pub mod sheet;
 
 #[cfg(feature = "cli")]
 pub mod cli;
+#[cfg(feature = "cli")]
+mod overlap_marks;
+#[cfg(feature = "cli")]
+mod overlaps_overlay;
 
 pub use rayon;
 #[cfg(test)]

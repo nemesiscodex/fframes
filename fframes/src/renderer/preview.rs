@@ -4,6 +4,7 @@
 use super::FFramesRendererRuntime;
 use super::renderer_error::{FFramesRendererError, FFramesRendererResult};
 use crate::diagnostics::{self, Diagnostic};
+use crate::pin::Relation;
 use crate::{
     AudioTimelineSamples, Color, FFramesContext, Frame, RenderOptions, ResolvedRenderingTimeline,
     TextCache, TimeBase, TimelineIndex, Video, VideoDecodersWorker, VideoSize, usvgr,
@@ -450,16 +451,17 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         .convert(&mut self.worker, frame)
     }
 
-    /// Converts `frames` and calls `each` with what `keep` keeps of every tree and the
-    /// problems found in it, in the order of `frames`. Stops at the first error of `each`.
+    /// Converts `frames` and calls `each` with what `keep` keeps of every tree (and of the
+    /// relations of its pinned elements, collected with `batch.overlaps`) and the problems
+    /// found in it, in the order of `frames`. Stops at the first error of `each`.
     ///
     /// With more than one thread, the threads call `Video::render_frame` and convert the
     /// frames while `each` works on this thread, see [`Schedule`].
     fn convert_each<T: Send>(
         &mut self,
         frames: &[usize],
-        batch: Batch,
-        keep: impl Fn(usvgr::Tree) -> T + Sync,
+        batch: Batch<'_>,
+        keep: impl Fn(usvgr::Tree, Vec<Relation>) -> T + Sync,
         mut each: impl FnMut(
             usize,
             FFramesRendererResult<T>,
@@ -477,17 +479,24 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         );
         let convert = |worker: &mut Worker, frame: usize| {
             if !batch.inspect {
-                return (conversion.convert(worker, frame).map(&keep), Vec::new());
+                let tree = conversion.convert(worker, frame);
+                return (tree.map(|tree| keep(tree, Vec::new())), Vec::new());
             }
-            let (tree, mut found) = diagnostics::collect(|| conversion.convert(worker, frame));
+            let ((tree, relations), mut found) = diagnostics::collect(|| match batch.overlaps {
+                Some(_) => crate::pin::collect_relations(|| conversion.convert(worker, frame)),
+                None => (conversion.convert(worker, frame), Vec::new()),
+            });
             if let Ok(tree) = &tree {
                 found.extend(diagnostics::inspect_tree(
                     tree,
                     tree.size().width(),
                     tree.size().height(),
                 ));
+                if let Some(overlaps) = batch.overlaps {
+                    found.extend(crate::overlaps::check_with(tree, overlaps, &relations));
+                }
             }
-            (tree.map(&keep), found)
+            (tree.map(|tree| keep(tree, relations)), found)
         };
 
         let threads = batch.threads.min(frames.len());
@@ -522,6 +531,13 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
             .to_string(&usvgr::WriteOptions::default()))
     }
 
+    /// Final on-screen boxes of every element in `frame`, in root `viewBox` units.
+    pub fn bounds(&mut self, frame: usize) -> FFramesRendererResult<crate::bounds::FrameBounds> {
+        Ok(crate::bounds::FrameBounds::from_tree(
+            &self.svg_tree(frame)?,
+        ))
+    }
+
     /// Renders a frame to pixels, over the video's `BACKGROUND_COLOR` exactly like the encoder.
     pub fn render(
         &mut self,
@@ -550,7 +566,7 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         renderer: &mut dyn FrameRenderer,
     ) -> FFramesRendererResult<(RgbaFrame, FrameReport)> {
         let mut rendered = None;
-        self.render_inspected_on(&[frame], renderer, 1, |pixels, report| {
+        self.render_inspected_on(&[frame], renderer, 1, None, |pixels, report, _, _| {
             rendered = Some((pixels, report));
             Ok(())
         })?;
@@ -575,13 +591,14 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: false,
+            overlaps: None,
             threads: convert_threads(),
             schedule: Schedule::Ahead,
         };
         self.convert_each(
             frames,
             batch,
-            |tree| tree,
+            |tree, _| tree,
             |frame, tree, _| {
                 let pixels =
                     renderer.render_tree(&tree?, TVideo::BACKGROUND_COLOR, width, height)?;
@@ -596,9 +613,29 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         &mut self,
         frames: &[usize],
         renderer: &mut dyn FrameRenderer,
-        each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
+        mut each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
-        self.render_inspected_on(frames, renderer, convert_threads(), each)
+        self.render_inspected_on(
+            frames,
+            renderer,
+            convert_threads(),
+            None,
+            |pixels, report, _, _| each(pixels, report),
+        )
+    }
+
+    /// [`Self::render_inspected_each`] with the checks of `overlaps` (`frame --overlaps`).
+    /// `each` also gets the converted frame and the relations of its pinned and `about`
+    /// elements, whose wrappers keep in it the ids the checks name.
+    #[cfg(feature = "cli")]
+    pub(crate) fn render_overlaps_each(
+        &mut self,
+        frames: &[usize],
+        renderer: &mut dyn FrameRenderer,
+        overlaps: &crate::overlaps::OverlapOptions,
+        each: impl FnMut(RgbaFrame, FrameReport, &usvgr::Tree, &[Relation]) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.render_inspected_on(frames, renderer, convert_threads(), Some(overlaps), each)
     }
 
     fn render_inspected_on(
@@ -606,13 +643,20 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         frames: &[usize],
         renderer: &mut dyn FrameRenderer,
         threads: usize,
-        mut each: impl FnMut(RgbaFrame, FrameReport) -> FFramesRendererResult<()>,
+        overlaps: Option<&crate::overlaps::OverlapOptions>,
+        mut each: impl FnMut(
+            RgbaFrame,
+            FrameReport,
+            &usvgr::Tree,
+            &[Relation],
+        ) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
         self.configure_renderer_cache(renderer);
         let (width, height) = self.size();
         let batch = Batch {
             fast_shapes: renderer.fast_shapes(),
             inspect: true,
+            overlaps,
             threads,
             schedule: Schedule::Ahead,
         };
@@ -620,11 +664,12 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         self.convert_each(
             frames,
             batch,
-            |tree| tree,
-            |frame, tree, found| {
+            |tree, relations| (tree, relations),
+            |frame, kept, found| {
+                let (tree, relations) = kept?;
                 let pixels =
-                    renderer.render_tree(&tree?, TVideo::BACKGROUND_COLOR, width, height)?;
-                each(pixels, report(&index, frame, found))
+                    renderer.render_tree(&tree, TVideo::BACKGROUND_COLOR, width, height)?;
+                each(pixels, report(&index, frame, found), &tree, &relations)
             },
         )
     }
@@ -633,7 +678,21 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
     /// panics) without rasterizing it.
     pub fn inspect(&mut self, frame: usize) -> FFramesRendererResult<FrameReport> {
         let mut inspected = None;
-        self.inspect_on(&[frame], 1, |report| {
+        self.inspect_on(&[frame], 1, None, |report| {
+            inspected = Some(report);
+            Ok(())
+        })?;
+        Ok(inspected.expect("the frame is inspected or an error is returned"))
+    }
+
+    /// [`Self::inspect`] with overlap checks enabled, see [`crate::overlaps::check`].
+    pub fn inspect_with_overlaps(
+        &mut self,
+        frame: usize,
+        overlaps: &crate::overlaps::OverlapOptions,
+    ) -> FFramesRendererResult<FrameReport> {
+        let mut inspected = None;
+        self.inspect_on(&[frame], 1, Some(overlaps), |report| {
             inspected = Some(report);
             Ok(())
         })?;
@@ -647,31 +706,48 @@ impl<'a, 'media: 'a, TVideo: Video> Previewer<'a, 'media, TVideo> {
         frames: &[usize],
         each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
-        self.inspect_on(frames, convert_threads(), each)
+        self.inspect_on(frames, convert_threads(), None, each)
+    }
+
+    /// [`Self::inspect_each`] with overlap checks enabled.
+    pub fn inspect_each_with_overlaps(
+        &mut self,
+        frames: &[usize],
+        overlaps: &crate::overlaps::OverlapOptions,
+        each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
+    ) -> FFramesRendererResult<()> {
+        self.inspect_on(frames, convert_threads(), Some(overlaps), each)
     }
 
     fn inspect_on(
         &mut self,
         frames: &[usize],
         threads: usize,
+        overlaps: Option<&crate::overlaps::OverlapOptions>,
         mut each: impl FnMut(FrameReport) -> FFramesRendererResult<()>,
     ) -> FFramesRendererResult<()> {
         let batch = Batch {
             fast_shapes: false,
             inspect: true,
+            overlaps,
             threads,
             schedule: Schedule::Parts,
         };
         let index = self.timeline_index.clone();
         // Only the problems are needed, so the trees are dropped on the threads.
-        self.convert_each(frames, batch, drop, |frame, tree, found| {
-            match tree {
-                // The panic is already reported as a diagnostic.
-                Ok(()) | Err(FFramesRendererError::FramePanicked(_)) => {}
-                Err(err) => return Err(err),
-            }
-            each(report(&index, frame, found))
-        })
+        self.convert_each(
+            frames,
+            batch,
+            |_, _| (),
+            |frame, tree, found| {
+                match tree {
+                    // The panic is already reported as a diagnostic.
+                    Ok(()) | Err(FFramesRendererError::FramePanicked(_)) => {}
+                    Err(err) => return Err(err),
+                }
+                each(report(&index, frame, found))
+            },
+        )
     }
 }
 
@@ -779,11 +855,13 @@ pub(super) fn default_svgr_rasterizer() -> Option<Box<dyn crate::SvgrRasterizer 
 
 /// How [`Previewer::convert_each`] converts frames.
 #[derive(Clone, Copy)]
-struct Batch {
+struct Batch<'r> {
     /// See [`FrameRenderer::fast_shapes`].
     fast_shapes: bool,
     /// Report the problems found while converting and those of [`diagnostics::inspect_tree`].
     inspect: bool,
+    /// With `inspect`, also run [`crate::overlaps::check`].
+    overlaps: Option<&'r crate::overlaps::OverlapOptions>,
     threads: usize,
     schedule: Schedule,
 }
@@ -1082,7 +1160,8 @@ mod batch_tests {
             frames,
             &mut CpuFrameRenderer::default(),
             4,
-            |pixels, report| {
+            None,
+            |pixels, report, _, _| {
                 rendered.push((pixels, without_fonts(report)));
                 Ok(())
             },
@@ -1163,7 +1242,7 @@ mod batch_tests {
         let mut previewer = Previewer::new(&video, &RenderOptions::default()).unwrap();
         let mut reports = Vec::new();
         previewer
-            .inspect_on(&FRAMES, 4, |report| {
+            .inspect_on(&FRAMES, 4, None, |report| {
                 reports.push(without_fonts(report));
                 Ok(())
             })
