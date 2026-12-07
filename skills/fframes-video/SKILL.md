@@ -234,6 +234,16 @@ element that appears, vanishes or jumps in front of another one instead of movin
 warning gives the `frame ... --crop ...` command to look at it; repeats of the same region
 (counters, blinking lights) are grouped into one warning.
 
+For callouts, labels and badges, pin them to what they name instead of typing coordinates:
+`pin(pill).id("price").to("chart", Edge::Top, 24.)` follows the element with `id="chart"`
+through camera moves; `pin(note).about("chart")` stays where it was placed by hand. Then run
+`F inspect --overlaps` (add `--zone x,y,w,h:webcam` for a keep-out area): it reports text over
+text, pinned and `about` elements covering named elements other than their target, `about`
+elements drifting from their target, with the times and the frame where each is largest.
+These are facts, not verdicts: decide for each whether that part may be covered at that time,
+and judge the fixed frame against the old one by eye. A clean report does not make a frame
+good. AGENTS.md section 5b of the fframes repository has the details.
+
 Rules:
 - Look at the PNGs before saying anything looks good.
 - Prefer `strip` to many `frame` calls. The size of its cells is `--width` (480 px by
@@ -264,6 +274,8 @@ times with commas.
 | --- | --- |
 | `timeline` | see scenes, durations, audio tracks and their mix settings |
 | `inspect [RANGE] [--every 0.1s \| --all-frames] [--fail-on warning] [--pops]` | find problems without rendering pixels; `--pops` also finds elements that pop in or out |
+| `inspect --overlaps [--zone x,y,w,h[:name]] [--check-overlap id[:allow]]` | overlap facts: text over text, pinned/`about`/checked elements over named elements, `about` drift, text in zones; one line per episode with its peak frame |
+| `frame TIMES --overlaps [--zone ...]` | the same facts drawn over the PNG: overlaps red, targets blue, zones amber |
 | `strip [RANGE \| TIMES] -n N [--columns 4] [--width 480] [--crop x,y,w,h]` | review flow and motion in one image |
 | `frame TIMES [-o dir] [--svg] [--crop x,y,w,h] [--zoom N] [--ids]` | full-size PNGs (and the laid-out SVG) of chosen frames, sharp crops, labelled elements |
 | `onion RANGE -n N` | see a movement's trajectory and easing |

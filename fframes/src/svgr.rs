@@ -28,10 +28,14 @@ impl<'a> Svgr<'a> {
         let Some(prepared) = crate::pin::prepare_pins(&mut self.svg_tree.nodes) else {
             return convert(&self);
         };
-        let stash = prepared.prune(&mut self.svg_tree.nodes);
-        let tree = convert(&self)?;
-        stash.restore(&mut self.svg_tree.nodes);
-        crate::pin::place_pins(&tree, &mut self.svg_tree.nodes);
+        if prepared.measures() {
+            let stash = prepared.prune(&mut self.svg_tree.nodes);
+            let tree = convert(&self)?;
+            stash.restore(&mut self.svg_tree.nodes);
+            crate::pin::place_pins(Some(&tree), &mut self.svg_tree.nodes);
+        } else {
+            crate::pin::place_pins(None, &mut self.svg_tree.nodes);
+        }
         convert(&self)
     }
 
