@@ -48,10 +48,21 @@ pub enum Diagnostic {
     MissingGlyph { message: String },
     /// Any other warning of the SVG converter.
     RendererWarning { message: String },
-    /// Text is partially outside the canvas, it is cut off in the video.
-    TextClipped { text: String, bbox: [f32; 4] },
+    /// Text is partially outside the canvas, it is cut off in the video. `owner` is the `id` of
+    /// the nearest named group it is in.
+    TextClipped {
+        text: String,
+        bbox: [f32; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     /// Text is entirely outside the canvas (fine while it animates in or out).
-    TextOffCanvas { text: String, bbox: [f32; 4] },
+    TextOffCanvas {
+        text: String,
+        bbox: [f32; 4],
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+    },
     /// A node's transform contains NaN or infinity, the node is not drawn.
     InvalidTransform { id: String },
     /// The frame has no visible content besides the background color.
@@ -105,6 +116,17 @@ pub enum Diagnostic {
         bounds: Bounds,
         other_bounds: Bounds,
     },
+    /// An element placed with `pin(..).about(target)` is further than `limit` from its target,
+    /// measured between the nearest edges of their visible boxes (`inspect --overlaps`).
+    AboutDrift {
+        element: String,
+        target: String,
+        distance: f32,
+        limit: f32,
+    },
+    /// An element placed with `pin(..).about(target)` is shown while no single element with the
+    /// `id` of its target is visible (`inspect --overlaps`).
+    AboutTargetMissing { element: String, target: String },
 }
 
 impl Diagnostic {
@@ -115,8 +137,12 @@ impl Diagnostic {
             None => text.to_owned(),
         };
         match self {
-            Diagnostic::TextClipped { text, .. } => format!("text_clipped:{text}"),
-            Diagnostic::TextOffCanvas { text, .. } => format!("text_off_canvas:{text}"),
+            Diagnostic::TextClipped { text, owner, .. } => {
+                format!("text_clipped:{}", owned(text, owner))
+            }
+            Diagnostic::TextOffCanvas { text, owner, .. } => {
+                format!("text_off_canvas:{}", owned(text, owner))
+            }
             Diagnostic::TextOverText {
                 a,
                 a_owner,
@@ -137,7 +163,24 @@ impl Diagnostic {
             Diagnostic::ElementOverlap { element, other, .. } => {
                 format!("element_overlap:{element}\0{other}")
             }
+            Diagnostic::AboutDrift {
+                element, target, ..
+            } => format!("about_drift:{element}\0{target}"),
             other => other.to_string(),
+        }
+    }
+
+    /// How large an overlap fact is in its frame, larger is worse: the covered share, the
+    /// drift distance, the area of the overlap. `inspect` reports each finding at the frame
+    /// where this peaks. `None` for the rest.
+    pub fn amount(&self) -> Option<f32> {
+        match self {
+            Diagnostic::ElementOverlap { covered, .. } => Some(*covered),
+            Diagnostic::AboutDrift { distance, .. } => Some(*distance),
+            Diagnostic::TextOverText { bounds, .. } | Diagnostic::TextInZone { bounds, .. } => {
+                Some(bounds.area())
+            }
+            _ => None,
         }
     }
 
@@ -157,7 +200,9 @@ impl Diagnostic {
             | Diagnostic::PinTargetMissing { .. }
             | Diagnostic::TextOverText { .. }
             | Diagnostic::TextInZone { .. }
-            | Diagnostic::ElementOverlap { .. } => Severity::Warning,
+            | Diagnostic::ElementOverlap { .. }
+            | Diagnostic::AboutDrift { .. }
+            | Diagnostic::AboutTargetMissing { .. } => Severity::Warning,
             Diagnostic::TextOffCanvas { .. } => Severity::Info,
         }
     }
@@ -178,13 +223,28 @@ impl std::fmt::Display for Diagnostic {
             | Diagnostic::CaptionError { message }
             | Diagnostic::MissingGlyph { message }
             | Diagnostic::RendererWarning { message } => write!(f, "{message}"),
-            Diagnostic::TextClipped { text, .. } => write!(
+            Diagnostic::TextClipped { text, owner, .. } => write!(
                 f,
-                "text \"{text}\" is cut off by the canvas edge (x={x:.0} y={y:.0} w={w:.0} h={h:.0})"
+                "{} is cut off by the canvas edge (x={x:.0} y={y:.0} w={w:.0} h={h:.0})",
+                owned_text(text, owner)
             ),
-            Diagnostic::TextOffCanvas { text, .. } => write!(
+            Diagnostic::TextOffCanvas { text, owner, .. } => write!(
                 f,
-                "text \"{text}\" is outside the canvas (x={x:.0} y={y:.0} w={w:.0} h={h:.0})"
+                "{} is outside the canvas (x={x:.0} y={y:.0} w={w:.0} h={h:.0})",
+                owned_text(text, owner)
+            ),
+            Diagnostic::AboutDrift {
+                element,
+                target,
+                distance,
+                limit,
+            } => write!(
+                f,
+                "\"{element}\" is {distance:.0} units from its target \"{target}\" (more than {limit:.0})"
+            ),
+            Diagnostic::AboutTargetMissing { element, target } => write!(
+                f,
+                "\"{element}\" is shown while its target \"{target}\" is not"
             ),
             Diagnostic::InvalidTransform { id } => {
                 write!(f, "node \"{id}\" has a NaN or infinite transform")
@@ -219,15 +279,11 @@ impl std::fmt::Display for Diagnostic {
                 b_owner,
                 bounds,
             } => {
-                let label = |text: &str, owner: &Option<String>| match owner {
-                    Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
-                    None => format!("text \"{text}\""),
-                };
                 write!(
                     f,
                     "{} and {} overlap by glyph boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
-                    label(a, a_owner),
-                    label(b, b_owner),
+                    owned_text(a, a_owner),
+                    owned_text(b, b_owner),
                     bounds.x,
                     bounds.y,
                     bounds.width,
@@ -240,10 +296,7 @@ impl std::fmt::Display for Diagnostic {
                 zone,
                 bounds,
             } => {
-                let label = match owner {
-                    Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
-                    None => format!("text \"{text}\""),
-                };
+                let label = owned_text(text, owner);
                 write!(
                     f,
                     "{label} is in zone \"{zone}\" by glyph boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
@@ -274,6 +327,14 @@ impl std::fmt::Display for Diagnostic {
                 }
             }
         }
+    }
+}
+
+/// `text "Hello" (in "card")`: a text and the nearest named group it is in.
+fn owned_text(text: &str, owner: &Option<String>) -> String {
+    match owner {
+        Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
+        None => format!("text \"{text}\""),
     }
 }
 
@@ -404,11 +465,19 @@ pub fn inspect_tree(tree: &usvgr::Tree, width: f32, height: f32) -> Vec<Diagnost
         diagnostics.push(Diagnostic::EmptyFrame);
     }
 
-    inspect_group(root, width, height, &mut diagnostics);
+    inspect_group(root, None, width, height, &mut diagnostics);
     diagnostics
 }
 
-fn inspect_group(group: &usvgr::Group, width: f32, height: f32, out: &mut Vec<Diagnostic>) {
+/// `owner` is the `id` of the nearest named group above `group`'s children.
+fn inspect_group(
+    group: &usvgr::Group,
+    owner: Option<&str>,
+    width: f32,
+    height: f32,
+    out: &mut Vec<Diagnostic>,
+) {
+    let owner = Some(group.id()).filter(|id| !id.is_empty()).or(owner);
     if !group.abs_transform().is_finite() {
         out.push(Diagnostic::InvalidTransform {
             id: group.id().to_owned(),
@@ -427,7 +496,7 @@ fn inspect_group(group: &usvgr::Group, width: f32, height: f32, out: &mut Vec<Di
                 {
                     check_transforms(group, out);
                 } else {
-                    inspect_group(group, width, height, out);
+                    inspect_group(group, owner, width, height, out);
                 }
             }
             usvgr::Node::Text(text) => {
@@ -460,11 +529,13 @@ fn inspect_group(group: &usvgr::Group, width: f32, height: f32, out: &mut Vec<Di
                     out.push(Diagnostic::TextOffCanvas {
                         text: content,
                         bbox: rect,
+                        owner: owner.map(str::to_owned),
                     });
                 } else if !inside {
                     out.push(Diagnostic::TextClipped {
                         text: content,
                         bbox: rect,
+                        owner: owner.map(str::to_owned),
                     });
                 }
             }
@@ -548,6 +619,7 @@ mod tests {
         };
         let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="200" height="100">
             <text x="150" y="50" font-size="40">clipped</text>
+            <g id="card"><g><text x="150" y="90" font-size="40">in card</text></g></g>
             <text x="500" y="50" font-size="40">gone</text>
             <text x="10" y="50" font-size="10">ok</text>
             <clipPath id="c"><rect width="200" height="100"/></clipPath>
@@ -556,10 +628,20 @@ mod tests {
         let tree = usvgr::Tree::from_str(svg, &options, &fontdb).unwrap();
         let diagnostics = inspect_tree(&tree, 200., 100.);
 
+        assert!(diagnostics.iter().any(
+            |d| matches!(d, Diagnostic::TextClipped { text, owner: None, .. } if text == "clipped")
+        ));
+        // The nearest named group names the text, so two cards with the same words are two
+        // findings.
+        let in_card = diagnostics
+            .iter()
+            .find(|d| matches!(d, Diagnostic::TextClipped { text, .. } if text == "in card"))
+            .expect("text in the card is clipped");
+        assert_eq!(in_card.group_key(), "text_clipped:card/in card");
         assert!(
-            diagnostics
-                .iter()
-                .any(|d| matches!(d, Diagnostic::TextClipped { text, .. } if text == "clipped"))
+            in_card
+                .to_string()
+                .starts_with("text \"in card\" (in \"card\") is cut off")
         );
         assert!(
             diagnostics

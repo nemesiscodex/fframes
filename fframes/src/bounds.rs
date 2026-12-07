@@ -72,6 +72,15 @@ impl Bounds {
         Self::new(left, top, right - left, bottom - top)
     }
 
+    /// Shortest distance between the edges of two boxes, 0 when they touch or overlap.
+    pub fn distance_to(&self, other: &Self) -> f32 {
+        let dx = (other.x - self.right()).max(self.x - other.right()).max(0.);
+        let dy = (other.y - self.bottom())
+            .max(self.y - other.bottom())
+            .max(0.);
+        dx.hypot(dy)
+    }
+
     pub(crate) fn union_into(target: &mut Option<Self>, other: Option<Self>) {
         if let Some(other) = other {
             *target = Some(match *target {

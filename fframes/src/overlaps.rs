@@ -32,6 +32,10 @@ pub struct OverlapOptions {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use checker::check;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use checker::check_with;
+#[cfg(all(feature = "cli", not(target_arch = "wasm32")))]
+pub(crate) use checker::{checked_boxes, is_solid};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod checker {
@@ -43,6 +47,7 @@ mod checker {
         Bounds, ElementBounds, ElementKind, FrameBounds, MIN_OPACITY, paint_opacity,
     };
     use crate::diagnostics::Diagnostic;
+    use crate::pin::Relation;
 
     /// Below this overlap size (in `viewBox` units on both axes), touching corners are noise.
     const MIN_OVERLAP: f32 = 1.;
@@ -51,9 +56,20 @@ mod checker {
     /// ...or smaller than this area in square `viewBox` units.
     const MIN_COVERED_AREA: f32 = 16.;
 
-    /// Checks `tree` for overlapping text glyph boxes, text entering `options.zones`,
-    /// and watched `options.elements` covering other named elements.
+    /// Checks `tree` for overlapping text glyph boxes, text entering `options.zones`, and
+    /// watched `options.elements` covering other named elements.
     pub fn check(tree: &usvgr::Tree, options: &OverlapOptions) -> Vec<Diagnostic> {
+        check_with(tree, options, &[])
+    }
+
+    /// [`check`], plus the pinned and `about` elements of `relations`: each is checked for
+    /// covering named elements other than its target, and each `about` element for being
+    /// away from its target.
+    pub(crate) fn check_with(
+        tree: &usvgr::Tree,
+        options: &OverlapOptions,
+        relations: &[Relation],
+    ) -> Vec<Diagnostic> {
         let mut raw_texts = Vec::new();
         let bounds = FrameBounds::build(tree, &mut |index, node| {
             if let usvgr::Node::Text(text) = node {
@@ -67,10 +83,73 @@ mod checker {
         if !options.zones.is_empty() {
             text_in_zones(&bounds, &texts, &options.zones, &mut found);
         }
-        if !options.elements.is_empty() {
-            element_covers(&bounds, &options.elements, &mut found);
+        let checks: Vec<ElementCheck> = options
+            .elements
+            .iter()
+            .cloned()
+            .chain(relations.iter().map(|relation| ElementCheck {
+                id: relation.element.clone(),
+                allow: Some(relation.target.clone()),
+            }))
+            .collect();
+        if !checks.is_empty() {
+            element_covers(&bounds, &checks, &mut found);
         }
+        about_targets(&bounds, relations, &mut found);
         found
+    }
+
+    /// Reports each shown `about` element that is further than its limit from its target, or
+    /// whose target is not visible.
+    fn about_targets(bounds: &FrameBounds, relations: &[Relation], found: &mut Vec<Diagnostic>) {
+        let elements = bounds.elements();
+        let seen = |part: usize| {
+            let part = &elements[part];
+            (part.opacity() >= MIN_OPACITY && !part.masked)
+                .then(|| part.visible_bounds())
+                .flatten()
+        };
+        for relation in relations {
+            let Some(limit) = relation.within else {
+                continue;
+            };
+            let Ok(element) = bounds.find(&relation.element) else {
+                continue;
+            };
+            let parts: Vec<Bounds> = bounds
+                .painted_parts(element, |_| false)
+                .filter_map(seen)
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let target = bounds.find(&relation.target).ok().and_then(|target| {
+                bounds
+                    .painted_parts(target, |_| false)
+                    .filter_map(seen)
+                    .reduce(|a, b| a.union(&b))
+            });
+            let Some(target) = target else {
+                found.push(Diagnostic::AboutTargetMissing {
+                    element: relation.element.clone(),
+                    target: relation.target.clone(),
+                });
+                continue;
+            };
+            let distance = parts
+                .iter()
+                .map(|part| part.distance_to(&target))
+                .fold(f32::INFINITY, f32::min)
+                .round();
+            if distance > limit {
+                found.push(Diagnostic::AboutDrift {
+                    element: relation.element.clone(),
+                    target: relation.target.clone(),
+                    distance,
+                    limit,
+                });
+            }
+        }
     }
 
     struct TextEntry<'t> {
@@ -282,11 +361,11 @@ mod checker {
         }
     }
 
-    fn is_solid(part: &ElementBounds) -> bool {
+    pub(crate) fn is_solid(part: &ElementBounds) -> bool {
         part.kind() != ElementKind::Shape || part.fill_opacity >= MIN_OPACITY
     }
 
-    fn checked_boxes(
+    pub(crate) fn checked_boxes(
         bounds: &FrameBounds,
         watched: &HashMap<usize, Option<usize>>,
     ) -> Vec<Option<Bounds>> {
