@@ -85,6 +85,52 @@ impl<'a> PinBuilder<'a> {
     }
 }
 
+impl<'a> PinBuilder<'a> {
+    /// Leaves the element where it was authored, but tells `inspect --overlaps` what it is
+    /// about: it reports the element when it is more than [`About::within`] units (96 by
+    /// default) from `target`, when it is shown while `target` is not, and when it covers
+    /// another named element besides `target`. For callouts placed by hand.
+    pub fn about(self, target: impl Into<String>) -> About<'a> {
+        About {
+            id: self.id,
+            content: self.content,
+            target: target.into(),
+            within: 96.,
+        }
+    }
+}
+
+/// An [`Svgr`] element placed by hand whose target `inspect --overlaps` knows, see
+/// [`PinBuilder::about`].
+#[cfg_attr(
+    any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"),
+    expect(dead_code, reason = "relations resolve only with compile-time-svgtree")
+)]
+#[must_use]
+#[derive(Debug, Clone)]
+pub struct About<'a> {
+    id: Option<String>,
+    content: Svgr<'a>,
+    target: String,
+    within: f32,
+}
+
+impl About<'_> {
+    /// Sets the SVG `id` of the wrapper `<g>`.
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        let id = id.into();
+        self.id = (!id.is_empty()).then_some(id);
+        self
+    }
+
+    /// Largest distance in `viewBox` units between the element's nearest visible part and
+    /// its target before `inspect --overlaps` reports it.
+    pub fn within(mut self, within: f32) -> Self {
+        self.within = within;
+        self
+    }
+}
+
 impl Pin<'_> {
     /// Sets the SVG `id` of the pinned wrapper `<g>`.
     pub fn id(mut self, id: impl Into<String>) -> Self {
@@ -128,7 +174,71 @@ impl<'a> From<Pin<'a>> for Svgr<'a> {
 }
 
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+impl<'a> From<About<'a>> for Svgr<'a> {
+    fn from(about: About<'a>) -> Self {
+        let id = resolve::encode_about(&about);
+        let content = about.content;
+        crate::svgr!(<g id={id}>{content}</g>)
+    }
+}
+
+#[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]
+impl<'a> From<About<'a>> for Svgr<'a> {
+    fn from(about: About<'a>) -> Self {
+        let content = about.content;
+        match about.id {
+            Some(id) => crate::svgr!(<g id={id}>{content}</g>),
+            None => content,
+        }
+    }
+}
+
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 pub(crate) use resolve::{place_pins, prepare_pins};
+
+/// What a pinned or [`About`] element in a converted frame relates to, for
+/// `inspect --overlaps`.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Relation {
+    /// The wrapper's `id` in the converted tree: its own, or `pin:<target>` /
+    /// `about:<target>` (`#2`, `#3` for more in a frame) given while relations are collected.
+    pub element: String,
+    pub target: String,
+    /// `Some(limit)` for [`About`] elements.
+    pub within: Option<f32>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+thread_local! {
+    static RELATIONS: std::cell::RefCell<Option<Vec<Relation>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` (which converts a frame) and returns the relations of the pinned and [`About`]
+/// elements it placed. While it runs, wrappers without an `id` get one, so the checks can
+/// name them. Empty without the `compile-time-svgtree` feature.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn collect_relations<R>(f: impl FnOnce() -> R) -> (R, Vec<Relation>) {
+    let previous = RELATIONS.with(|r| r.borrow_mut().replace(Vec::new()));
+    let result = f();
+    let collected = RELATIONS.with(|r| std::mem::replace(&mut *r.borrow_mut(), previous));
+    (result, collected.unwrap_or_default())
+}
+
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+fn collecting_relations() -> bool {
+    RELATIONS.with(|r| r.borrow().is_some())
+}
+
+#[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
+fn push_relation(relation: Relation) {
+    RELATIONS.with(|r| {
+        if let Some(relations) = r.borrow_mut().as_mut() {
+            relations.push(relation);
+        }
+    });
+}
 
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
 mod resolve {
@@ -141,11 +251,45 @@ mod resolve {
         AId, Attribute, EId, NestedNodeData, NestedNodeKind, SvgAttributeValue, svgrtypes,
     };
 
-    use super::{Edge, Pin};
+    use super::{About, Edge, Pin, Relation, collecting_relations, push_relation};
     use crate::bounds::{Bounds, FrameBounds, LookupError, MIN_OPACITY, MappedId};
     use crate::diagnostics::{self, Diagnostic};
 
     const PIN_PREFIX: &str = "fframes:pin ";
+    const ABOUT_PREFIX: &str = "fframes:about ";
+
+    fn is_wrapper(id: &str) -> bool {
+        id.starts_with(PIN_PREFIX) || id.starts_with(ABOUT_PREFIX)
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    struct AboutSpec {
+        id: Option<String>,
+        target: String,
+        within: f32,
+    }
+
+    pub(super) fn encode_about(about: &About<'_>) -> String {
+        PINS_USED.store(true, Ordering::Relaxed);
+        let id = about.id.as_deref().map_or(Cow::Borrowed(""), escape);
+        format!(
+            "{ABOUT_PREFIX}{id} {} {}",
+            escape(&about.target),
+            about.within
+        )
+    }
+
+    fn decode_about(raw: &str) -> Option<AboutSpec> {
+        let mut fields = raw.strip_prefix(ABOUT_PREFIX)?.split(' ');
+        let id = unescape(fields.next()?)?;
+        let spec = AboutSpec {
+            id: (!id.is_empty()).then_some(id),
+            target: unescape(fields.next()?)?,
+            within: fields.next()?.parse().ok()?,
+        };
+        let _ = fields.next(); // optional sequence number appended by `prepare_pins`
+        fields.next().is_none().then_some(spec)
+    }
 
     /// Set once any [`Pin`] is converted to [`Svgr`]; videos without pins pay one atomic load.
     static PINS_USED: AtomicBool = AtomicBool::new(false);
@@ -253,7 +397,7 @@ mod resolve {
             if node.kind == (NestedNodeKind::Element { tag_name: EId::G })
                 && let Some(id_idx) = node.attrs.iter().position(|a| {
                     a.name == AId::Id
-                        && matches!(&a.value, SvgAttributeValue::StringStorage(s) if s.starts_with(PIN_PREFIX))
+                        && matches!(&a.value, SvgAttributeValue::StringStorage(s) if is_wrapper(s))
                 })
             {
                 f(node, id_idx);
@@ -262,7 +406,10 @@ mod resolve {
         }
     }
 
-    pub(crate) struct PreparedPins(HashSet<String>);
+    /// The targets of a frame's pins, and the `id`s of its `about` wrappers that other pins
+    /// target. `None` when the frame has `about` wrappers only: nothing moves, so nothing
+    /// needs measuring.
+    pub(crate) struct PreparedPins(Option<HashSet<String>>);
 
     pub(crate) struct Stash<'a>(Vec<StashOp<'a>>);
 
@@ -293,23 +440,24 @@ mod resolve {
         }
     }
 
-    /// Numbers pinned wrappers in document order and records their targets.
-    /// Returns `None` when the frame has no pins, so conversion runs once.
+    /// Numbers pinned and `about` wrappers in document order and records the pins' targets.
+    /// Returns `None` when the frame has neither, so conversion runs once.
     pub(crate) fn prepare_pins(nodes: &mut [Option<NestedNodeData<'_>>]) -> Option<PreparedPins> {
         if !PINS_USED.load(Ordering::Relaxed) {
             return None;
         }
-        let (mut next, mut targets) = (0usize, HashSet::new());
+        let (mut next, mut targets, mut pins) = (0usize, HashSet::new(), false);
         each_pin(nodes, &mut |node, id_idx| {
             if let SvgAttributeValue::StringStorage(id) = &node.attrs[id_idx].value {
                 if let Some(spec) = decode(id.as_str()) {
                     targets.insert(spec.target);
+                    pins = true;
                 }
                 node.attrs[id_idx].value = format!("{} {next}", id.as_str()).into();
                 next += 1;
             }
         });
-        (next > 0).then_some(PreparedPins(targets))
+        (next > 0).then_some(PreparedPins(pins.then_some(targets)))
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -374,18 +522,30 @@ mod resolve {
             (AId::Mask | AId::Filter | AId::Style, _) => true,
             (AId::Id, SvgAttributeValue::StringStorage(id)) => {
                 let id = id.as_str();
-                (tag == EId::G && id.starts_with(PIN_PREFIX)) || targets.contains(id)
+                (tag == EId::G && id.starts_with(PIN_PREFIX))
+                    || targets.contains(id)
+                    || decode_about(id)
+                        .and_then(|about| about.id)
+                        .is_some_and(|id| targets.contains(&id))
             }
             _ => false,
         })
     }
 
     impl PreparedPins {
+        /// Whether the frame has pins, which need a measurement pass before they are placed.
+        pub(crate) fn measures(&self) -> bool {
+            self.0.is_some()
+        }
+
         /// Temporarily detaches subtrees that cannot affect any pin or target so the
         /// measurement pass converts only pins, targets, ancestors, and definitions.
         pub(crate) fn prune<'a>(&self, nodes: &mut [Option<NestedNodeData<'a>>]) -> Stash<'a> {
+            let Some(targets) = &self.0 else {
+                return Stash(Vec::new());
+            };
             let mut ops = Vec::new();
-            if prune_slice(nodes, &self.0, &mut ops) == Prune::Abort {
+            if prune_slice(nodes, targets, &mut ops) == Prune::Abort {
                 restore_into(nodes, &mut ops.into_iter());
                 return Stash(Vec::new());
             }
@@ -441,25 +601,56 @@ mod resolve {
         Prune::Keep
     }
 
-    /// Resolves all pinned wrappers against `tree`, writes their final `transform`/`display`,
-    /// and restores each wrapper's clean user `id` (or removes `id` if none was set).
-    pub(crate) fn place_pins(tree: &usvgr::Tree, nodes: &mut [Option<NestedNodeData<'_>>]) {
-        let plan = plan(tree);
+    /// Resolves all pinned wrappers against `measured` (the frame converted once, `None` when
+    /// it has `about` wrappers only), writes their final `transform`/`display`, and restores
+    /// each wrapper's clean user `id` (or removes `id` if none was set).
+    pub(crate) fn place_pins(
+        measured: Option<&usvgr::Tree>,
+        nodes: &mut [Option<NestedNodeData<'_>>],
+    ) {
+        let plan = measured.map(plan).unwrap_or_default();
         apply(&plan, nodes);
     }
 
     fn apply(plan: &Plan, nodes: &mut [Option<NestedNodeData<'_>>]) {
+        let collecting = collecting_relations();
+        let mut unnamed: HashMap<String, usize> = HashMap::new();
         each_pin(nodes, &mut |node, id_idx| {
             let SvgAttributeValue::StringStorage(raw_id) = &node.attrs[id_idx].value else {
                 return;
             };
             let raw_id = raw_id.as_str().to_owned();
-            let user_id = decode(&raw_id).and_then(|spec| spec.id);
+            let (user_id, target, within) = match decode(&raw_id) {
+                Some(spec) => (spec.id, spec.target, None),
+                None => match decode_about(&raw_id) {
+                    Some(about) => (about.id, about.target, Some(about.within)),
+                    None => return,
+                },
+            };
             let action = plan.get(raw_id.as_str()).copied();
+            let mut user_id = user_id;
+            if collecting && action != Some(Action::Hide) {
+                let element = user_id.get_or_insert_with(|| {
+                    let kind = if within.is_some() { "about" } else { "pin" };
+                    let base = format!("{kind}:{target}");
+                    let seen = unnamed.entry(base.clone()).or_default();
+                    *seen += 1;
+                    match *seen {
+                        1 => base,
+                        n => format!("{base}#{n}"),
+                    }
+                });
+                push_relation(Relation {
+                    element: element.clone(),
+                    target,
+                    within,
+                });
+            }
 
             let mut attrs = std::mem::take(&mut node.attrs).into_vec();
             attrs.retain(|a| {
-                a.name != AId::Id && a.name != AId::Transform && a.name != AId::Display
+                a.name != AId::Id
+                    && (within.is_some() || (a.name != AId::Transform && a.name != AId::Display))
             });
             if let Some(id) = user_id {
                 attrs.push(Attribute {
@@ -566,9 +757,15 @@ mod resolve {
                     name: spec.id.map(Box::from),
                     exclude_from_parent: true,
                 },
-                None => MappedId {
-                    name: (!raw.is_empty()).then(|| Box::from(raw)),
-                    exclude_from_parent: false,
+                None => match decode_about(raw) {
+                    Some(about) => MappedId {
+                        name: about.id.map(Box::from),
+                        exclude_from_parent: false,
+                    },
+                    None => MappedId {
+                        name: (!raw.is_empty()).then(|| Box::from(raw)),
+                        exclude_from_parent: false,
+                    },
                 },
             },
             &mut |index, node| {
@@ -935,6 +1132,106 @@ mod resolve {
             ));
             assert!(found.is_empty(), "{found:?}");
             assert_box(&fb, "pill", Bounds::new(330., 210., 80., 20.));
+        }
+
+        #[test]
+        fn about_stays_where_authored_and_strips_internal_id() {
+            let (tree, fb, found) = resolve_frame(svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                    <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+                    <g transform="translate(40 50)">{pin(pill()).id("note").about("chef")}</g>
+                    {pin(pill()).about("chef")}
+                </svg>
+            ));
+            assert!(found.is_empty(), "{found:?}");
+            assert_box(&fb, "note", Bounds::new(40., 50., 80., 20.));
+            let serialized = tree.to_string(&usvgr::WriteOptions::default());
+            assert!(!serialized.contains("fframes:"), "{serialized}");
+        }
+
+        /// Converts like `inspect --overlaps` does and runs the checks.
+        fn inspect_frame(svg: Svgr<'_>) -> (FrameBounds, Vec<Relation>, Vec<Diagnostic>) {
+            let (options, fontdb) = dm_sans();
+            let mut cache = usvgr::Cache::default();
+            let ((tree, relations), mut found) = diagnostics::collect(|| {
+                super::super::collect_relations(|| {
+                    svg.into_svg_tree(&options, &mut cache, &fontdb).unwrap()
+                })
+            });
+            found.extend(crate::overlaps::check_with(
+                &tree,
+                &crate::overlaps::OverlapOptions::default(),
+                &relations,
+            ));
+            (FrameBounds::from_tree(&tree), relations, found)
+        }
+
+        #[test]
+        fn relations_name_unnamed_wrappers_while_inspecting() {
+            let (fb, relations, _) = inspect_frame(svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                    <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+                    {pin(pill()).to("chef", Edge::Top, 10.)}
+                    {pin(pill()).to("chef", Edge::Bottom, 10.)}
+                    {pin(pill()).id("note").about("chef").within(500.)}
+                    {pin(pill()).to("nobody", Edge::Top, 10.)}
+                </svg>
+            ));
+            let relation = |element: &str, within| Relation {
+                element: element.into(),
+                target: "chef".into(),
+                within,
+            };
+            assert_eq!(
+                relations,
+                [
+                    relation("pin:chef", None),
+                    relation("pin:chef#2", None),
+                    relation("note", Some(500.)),
+                ]
+            );
+            assert_box(&fb, "pin:chef#2", Bounds::new(330., 330., 80., 20.));
+        }
+
+        #[test]
+        fn inspect_reports_drift_missing_targets_and_covered_elements() {
+            let (_, _, found) = inspect_frame(svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1000">
+                    <rect id="chef" x="320" y="240" width="100" height="80" fill="#000" />
+                    <rect id="clock" x="320" y="180" width="100" height="40" fill="#00f" />
+                    // Pinned over its own target: allowed. Pinned above it: covers the clock.
+                    {pin(pill()).id("on-chef").to("chef", Edge::Center, 0.)}
+                    {pin(pill()).id("over-clock").to("chef", Edge::Top, 30.)}
+                    // 400 units right of the chef, with the default limit of 96.
+                    <g transform="translate(820 260)">{pin(pill()).id("far").about("chef")}</g>
+                    {pin(pill()).id("lost").about("gone")}
+                </svg>
+            ));
+            let facts: Vec<String> = found.iter().map(ToString::to_string).collect();
+            assert!(
+                found.iter().any(|d| matches!(d, Diagnostic::ElementOverlap { element, other, .. } if element == "over-clock" && other == "clock")),
+                "{facts:#?}"
+            );
+            assert!(
+                !found.iter().any(|d| matches!(d, Diagnostic::ElementOverlap { element, .. } if element == "on-chef")),
+                "{facts:#?}"
+            );
+            assert!(
+                found.contains(&Diagnostic::AboutDrift {
+                    element: "far".into(),
+                    target: "chef".into(),
+                    distance: 400.,
+                    limit: 96.,
+                }),
+                "{facts:#?}"
+            );
+            assert!(
+                found.contains(&Diagnostic::AboutTargetMissing {
+                    element: "lost".into(),
+                    target: "gone".into(),
+                }),
+                "{facts:#?}"
+            );
         }
     }
 }
