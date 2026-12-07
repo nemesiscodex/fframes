@@ -20,13 +20,15 @@ use super::{
     continuity::{PopDetector, PopKind},
     element_labels::{self, LabelledElement},
     fframes_logger::FFramesLoggerVariant,
-    sheet,
+    overlap_marks, overlaps_overlay, sheet,
 };
+use crate::bounds::{Bounds, FrameBounds};
 use crate::diagnostics::Severity;
+use crate::overlaps::{ElementCheck, OverlapOptions, Zone};
 use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
@@ -190,6 +192,19 @@ pub struct FrameArgs {
     /// Outline every element that has an `id` and label it with its id (listed in --json).
     #[arg(long)]
     pub ids: bool,
+    /// Draw the facts of `inspect --overlaps`: overlaps (red), zones (amber), pinned, `about`
+    /// and --check-overlap elements (green with no fact, red named in one), the targets of
+    /// pinned and `about` elements (blue). The facts are listed too.
+    #[arg(long)]
+    pub overlaps: bool,
+    /// Keep-out rectangle `x,y,w,h[:name]` as in `inspect --zone` (implies `--overlaps`).
+    /// Repeatable.
+    #[arg(long, value_name = "X,Y,W,H[:NAME]", value_parser = parse_zone)]
+    pub zone: Vec<Zone>,
+    /// Named element to check as in `inspect --check-overlap` (implies `--overlaps`).
+    /// Repeatable.
+    #[arg(long, value_name = "ID[:ALLOW]", value_parser = parse_element_check)]
+    pub check_overlap: Vec<ElementCheck>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -259,6 +274,17 @@ pub struct InspectArgs {
     /// appears, vanishes or jumps in front of another one instead of moving there.
     #[arg(long)]
     pub pops: bool,
+    /// Report overlapping text by glyph boxes (warnings).
+    #[arg(long)]
+    pub overlaps: bool,
+    /// Keep-out rectangle `x,y,w,h[:name]` in `viewBox` units; reports text entering it
+    /// (implies `--overlaps`). Repeatable.
+    #[arg(long, value_name = "X,Y,W,H[:NAME]", value_parser = parse_zone)]
+    pub zone: Vec<Zone>,
+    /// Check what the named element `id` covers among other named elements (`id[:allow]`,
+    /// where `allow` is an optional target id it may overlap; implies `--overlaps`). Repeatable.
+    #[arg(long, value_name = "ID[:ALLOW]", value_parser = parse_element_check)]
+    pub check_overlap: Vec<ElementCheck>,
 }
 
 /// A rectangle in the video's pixels.
@@ -287,6 +313,47 @@ fn parse_region(value: &str) -> Result<Region, String> {
             "`{value}`: expected `x,y,width,height` with a positive width and height"
         )),
     }
+}
+
+fn parse_zone(value: &str) -> Result<Zone, String> {
+    let (coords, name) = match value.split_once(':') {
+        Some((coords, name)) if !name.trim().is_empty() => (coords, Some(name.trim().to_owned())),
+        Some(_) => return Err(format!("`{value}`: zone name after `:` cannot be empty")),
+        None => (value, None),
+    };
+    let region = parse_region(coords)?;
+    let bounds = Bounds::new(
+        region.x as f32,
+        region.y as f32,
+        region.width as f32,
+        region.height as f32,
+    );
+    let name = name.unwrap_or_else(|| {
+        format!(
+            "{:.0},{:.0} {:.0}x{:.0}",
+            bounds.x, bounds.y, bounds.width, bounds.height
+        )
+    });
+    Ok(Zone { name, bounds })
+}
+
+fn parse_element_check(value: &str) -> Result<ElementCheck, String> {
+    let (id, allow) = if let Some((id, allow)) = value.split_once(':') {
+        let (id, allow) = (id.trim(), allow.trim());
+        if id.is_empty() || allow.is_empty() {
+            return Err(format!(
+                "`{value}`: expected `id` or `id:allow` with non-empty ids"
+            ));
+        }
+        (id.to_owned(), Some(allow.to_owned()))
+    } else {
+        let id = value.trim();
+        if id.is_empty() {
+            return Err("`--check-overlap` id cannot be empty".to_owned());
+        }
+        (id.to_owned(), None)
+    };
+    Ok(ElementCheck { id, allow })
 }
 
 /// Larger frames do not fit into the GPU surfaces of the Skia backend.
@@ -899,25 +966,46 @@ fn frame<'a, 'm: 'a, V: Video>(
 
     let specs = resolve_frames(previewer, &args.at)?;
     let frames: Vec<usize> = specs.iter().map(|(_, frame)| *frame).collect();
-    let mut rendered = Vec::with_capacity(frames.len());
-    previewer
-        .render_inspected_each(&frames, renderer, |mut pixels, report| {
-            // The labels of `--ids` need the whole frame. Without them only the crop stays in
-            // memory until all frames are done, which is small also at a large zoom.
-            if !args.ids
-                && let Some(crop) = args.crop
-            {
-                pixels = crop_frame::<V>(&pixels, crop);
+    // The overlays need the whole frame. Without them only the crop stays in memory until all
+    // frames are done, which is small also at a large zoom.
+    let overlaps =
+        (args.overlaps || !args.zone.is_empty() || !args.check_overlap.is_empty()).then(|| {
+            OverlapOptions {
+                zones: args.zone.clone(),
+                elements: args.check_overlap.clone(),
             }
-            rendered.push((pixels, report));
-            Ok(())
-        })
-        .map_err(err)?;
+        });
+    let overlaid = args.ids || overlaps.is_some();
+    let mut rendered = Vec::with_capacity(frames.len());
+    let mut keep = |mut pixels, report, marks| {
+        if !overlaid && let Some(crop) = args.crop {
+            pixels = crop_frame::<V>(&pixels, crop);
+        }
+        rendered.push((pixels, report, marks));
+        Ok(())
+    };
+    match &overlaps {
+        Some(options) => previewer.render_overlaps_each(
+            &frames,
+            renderer,
+            options,
+            |pixels, report: FrameReport, tree, relations| {
+                let bounds = FrameBounds::from_tree(tree);
+                let found = report.diagnostics.iter().map(|d| &d.diagnostic);
+                let marks = overlap_marks::marks(&bounds, options, relations, found);
+                keep(pixels, report, Some((bounds.canvas(), marks)))
+            },
+        ),
+        None => previewer.render_inspected_each(&frames, renderer, |pixels, report| {
+            keep(pixels, report, None)
+        }),
+    }
+    .map_err(err)?;
 
     let mut results = Vec::new();
     let mut images = Vec::new();
     let mut used_names = HashSet::new();
-    for ((spec, frame), (mut pixels, report)) in specs.into_iter().zip(rendered) {
+    for ((spec, frame), (mut pixels, report, marks)) in specs.into_iter().zip(rendered) {
         let elements = if args.ids {
             let tree = previewer.svg_tree(frame).map_err(err)?;
             let mut elements = element_labels::labelled_elements(&tree);
@@ -941,9 +1029,17 @@ fn frame<'a, 'm: 'a, V: Video>(
         } else {
             None
         };
-        if args.ids
-            && let Some(crop) = args.crop
-        {
+        if let Some((canvas, marks)) = &marks {
+            pixels = overlaps_overlay::draw_marks(
+                &pixels,
+                *canvas,
+                marks,
+                previewer.font_db(),
+                previewer.options().default_font,
+            )
+            .map_err(err)?;
+        }
+        if overlaid && let Some(crop) = args.crop {
             pixels = crop_frame::<V>(&pixels, crop);
         }
         let mut name = file_name(&spec);
@@ -1231,9 +1327,8 @@ fn timeline<'a, 'm: 'a, V: Video>(json: bool, previewer: &Previewer<'a, 'm, V>) 
 #[derive(Serialize)]
 struct Finding {
     severity: Severity,
-    #[serde(skip)]
-    key: String,
-    /// The message as seen in the first frame.
+    /// The message as seen in the first frame, or in the frame where an overlap fact is
+    /// largest.
     message: String,
     first_frame: usize,
     last_frame: usize,
@@ -1242,6 +1337,89 @@ struct Finding {
     /// Number of checked frames it was found in.
     frames: usize,
     scenes: Vec<String>,
+    /// [`crate::diagnostics::Diagnostic::amount`] in the frame of `message`.
+    #[serde(skip)]
+    largest: Option<f32>,
+    /// The frame of `message` when it is an overlap fact.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_frame: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    peak_seconds: Option<f32>,
+}
+
+/// The findings of `inspect`: the reports of the checked frames, in frame order, grouped by
+/// [`crate::diagnostics::Diagnostic::group_key`]. With `episodes`, a finding that is gone in a
+/// checked frame and comes back is a new finding with its own times and scenes, so an overlap
+/// that happens twice in a film is reported twice.
+struct Findings {
+    list: Vec<Finding>,
+    /// Index in `list` of the latest finding for each key.
+    latest: HashMap<String, usize>,
+    episodes: bool,
+    info: bool,
+    /// The frame checked before the one being added.
+    previous: Option<usize>,
+}
+
+impl Findings {
+    fn new(episodes: bool, info: bool) -> Self {
+        Self {
+            list: Vec::new(),
+            latest: HashMap::new(),
+            episodes,
+            info,
+            previous: None,
+        }
+    }
+
+    fn add(&mut self, report: FrameReport) {
+        let frame = report.frame;
+        let previous = self.previous.replace(frame);
+        for diagnostic in report.diagnostics {
+            if diagnostic.severity == Severity::Info && !self.info {
+                continue;
+            }
+            let amount = diagnostic.diagnostic.amount();
+            let open = self.latest.get(&diagnostic.key).copied().filter(|&i| {
+                let f = &self.list[i];
+                !self.episodes || f.last_frame == frame || Some(f.last_frame) == previous
+            });
+            if let Some(index) = open {
+                let finding = &mut self.list[index];
+                if finding.last_frame != frame {
+                    finding.last_frame = frame;
+                    finding.last_seconds = report.seconds;
+                    finding.frames += 1;
+                }
+                for scene in &report.scenes {
+                    if !finding.scenes.contains(scene) {
+                        finding.scenes.push(scene.clone());
+                    }
+                }
+                if amount > finding.largest {
+                    finding.message = diagnostic.message;
+                    finding.largest = amount;
+                    finding.peak_frame = Some(frame);
+                    finding.peak_seconds = Some(report.seconds);
+                }
+            } else {
+                self.latest.insert(diagnostic.key, self.list.len());
+                self.list.push(Finding {
+                    severity: diagnostic.severity,
+                    message: diagnostic.message,
+                    first_frame: frame,
+                    last_frame: frame,
+                    first_seconds: report.seconds,
+                    last_seconds: report.seconds,
+                    frames: 1,
+                    scenes: report.scenes.clone(),
+                    largest: amount,
+                    peak_frame: amount.map(|_| frame),
+                    peak_seconds: amount.map(|_| report.seconds),
+                });
+            }
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -1362,7 +1540,6 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
             }
             Finding {
                 severity: Severity::Warning,
-                key: format!("pop:{first}:{}:{}", pop.x, pop.y),
                 message: format!(
                     "pop at {x:.0},{y:.0} {w:.0}x{h:.0}{repeats}: the picture {what}; compare \
                      `frame {compare} --crop {x:.0},{y:.0},{w:.0},{h:.0}`"
@@ -1373,6 +1550,9 @@ fn scan_pops<'a, 'm: 'a, V: Video>(
                 last_seconds,
                 frames: frames.len(),
                 scenes,
+                largest: None,
+                peak_frame: None,
+                peak_seconds: None,
             }
         })
         .collect())
@@ -1409,41 +1589,24 @@ fn inspect<'a, 'm: 'a, V: Video>(
     frames.sort_unstable();
     frames.dedup();
 
-    let mut findings: Vec<Finding> = Vec::new();
-    previewer
-        .inspect_each(&frames, |report| {
-            let frame = report.frame;
-            for diagnostic in report.diagnostics {
-                if diagnostic.severity == Severity::Info && !args.info {
-                    continue;
-                }
-                match findings.iter_mut().find(|f| f.key == diagnostic.key) {
-                    Some(finding) => {
-                        finding.last_frame = frame;
-                        finding.last_seconds = report.seconds;
-                        finding.frames += 1;
-                        for scene in &report.scenes {
-                            if !finding.scenes.contains(scene) {
-                                finding.scenes.push(scene.clone());
-                            }
-                        }
-                    }
-                    None => findings.push(Finding {
-                        severity: diagnostic.severity,
-                        key: diagnostic.key,
-                        message: diagnostic.message,
-                        first_frame: frame,
-                        last_frame: frame,
-                        first_seconds: report.seconds,
-                        last_seconds: report.seconds,
-                        frames: 1,
-                        scenes: report.scenes.clone(),
-                    }),
-                }
-            }
-            Ok(())
-        })
-        .map_err(err)?;
+    let overlaps = args.overlaps || !args.zone.is_empty() || !args.check_overlap.is_empty();
+    let mut grouped = Findings::new(overlaps, args.info);
+    let record = |report: FrameReport| {
+        grouped.add(report);
+        Ok(())
+    };
+    if overlaps {
+        let options = OverlapOptions {
+            zones: args.zone,
+            elements: args.check_overlap,
+        };
+        previewer
+            .inspect_each_with_overlaps(&frames, &options, record)
+            .map_err(err)?;
+    } else {
+        previewer.inspect_each(&frames, record).map_err(err)?;
+    }
+    let mut findings = grouped.list;
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -1491,6 +1654,11 @@ fn inspect<'a, 'm: 'a, V: Video>(
                 scenes_label(&f.scenes),
                 f.message
             );
+            if let (Some(frame), Some(seconds)) = (f.peak_frame, f.peak_seconds)
+                && f.frames > 1
+            {
+                let _ = write!(text, " (largest at {seconds:.2}s, frame {frame})");
+            }
         }
         text
     });
@@ -1956,6 +2124,23 @@ mod tests {
             cli.command,
             Some(Command::Inspect(InspectArgs { pops: true, .. }))
         ));
+
+        let cli = Cli::<NoArgs>::try_parse_from([
+            "video",
+            "inspect",
+            "--overlaps",
+            "--zone",
+            "1400,700,520,380:webcam",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Inspect(InspectArgs {
+                overlaps: true,
+                ref zone,
+                ..
+            })) if zone.len() == 1 && zone[0].name == "webcam"
+        ));
     }
 
     #[test]
@@ -1965,5 +2150,93 @@ mod tests {
         assert!(parse_region("1,2,3").is_err());
         assert!(parse_region("1,2,0,4").is_err());
         assert!(parse_region("a,2,3,4").is_err());
+    }
+
+    #[test]
+    fn parses_zones() {
+        let named = parse_zone("10,20,300,400:webcam").unwrap();
+        assert_eq!(named.name, "webcam");
+        assert_eq!(named.bounds, Bounds::new(10., 20., 300., 400.));
+
+        let unnamed = parse_zone("10,20,300,400").unwrap();
+        assert_eq!(unnamed.name, "10,20 300x400");
+
+        assert!(parse_zone("10,20,300,400:").is_err());
+        assert!(parse_zone("10,20,0,400:bad").is_err());
+    }
+
+    #[test]
+    fn parses_element_checks() {
+        assert_eq!(
+            parse_element_check("pstack").unwrap(),
+            ElementCheck {
+                id: "pstack".into(),
+                allow: None,
+            }
+        );
+        assert_eq!(
+            parse_element_check("pstack:chef").unwrap(),
+            ElementCheck {
+                id: "pstack".into(),
+                allow: Some("chef".into()),
+            }
+        );
+        assert!(parse_element_check("").is_err());
+        assert!(parse_element_check("pstack:").is_err());
+        assert!(parse_element_check(":chef").is_err());
+    }
+
+    fn overlap_report(frame: usize, covered: Option<f32>) -> FrameReport {
+        let diagnostics = covered
+            .map(|covered| {
+                crate::diagnostics::Diagnostic::ElementOverlap {
+                    element: "pill".into(),
+                    other: "clock".into(),
+                    covered,
+                    on_top: true,
+                    bounds: Bounds::new(0., 0., 10., 10.),
+                    other_bounds: Bounds::new(0., 0., 20., 20.),
+                }
+                .into()
+            })
+            .into_iter()
+            .collect();
+        FrameReport {
+            frame,
+            seconds: frame as f32 / 10.,
+            scenes: vec!["Intro".into()],
+            diagnostics,
+        }
+    }
+
+    #[test]
+    fn overlap_that_comes_back_is_a_new_episode_with_its_peak() {
+        let covered = [Some(0.1), Some(0.4), Some(0.2), None, Some(0.3), Some(0.3)];
+        let mut episodes = Findings::new(true, false);
+        let mut merged = Findings::new(false, false);
+        for (frame, covered) in covered.into_iter().enumerate() {
+            episodes.add(overlap_report(frame, covered));
+            merged.add(overlap_report(frame, covered));
+        }
+
+        let spans: Vec<_> = episodes
+            .list
+            .iter()
+            .map(|f| (f.first_frame, f.last_frame, f.frames, f.peak_frame))
+            .collect();
+        assert_eq!(spans, [(0, 2, 3, Some(1)), (4, 5, 2, Some(4))]);
+        assert!(
+            episodes.list[0].message.contains("40%"),
+            "{}",
+            episodes.list[0].message
+        );
+
+        // Without episodes (no overlap checks), one finding spans the gap as before.
+        let spans: Vec<_> = merged
+            .list
+            .iter()
+            .map(|f| (f.first_frame, f.last_frame, f.frames))
+            .collect();
+        assert_eq!(spans, [(0, 5, 5)]);
     }
 }

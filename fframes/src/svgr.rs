@@ -12,15 +12,31 @@ pub struct Svgr<'a> {
 }
 
 impl<'a> Svgr<'a> {
+    /// Resolves elements pinned with [`crate::pin`] against their targets before returning
+    /// the final `usvgr::Tree`. Frames without pins convert once.
     #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
     pub fn into_svg_tree(
-        self,
+        mut self,
         opt: &usvgr::Options,
         cache: &mut usvgr::Cache,
         fontdb: &usvgr::fontdb::Database,
     ) -> Result<usvgr::Tree> {
-        usvgr::Tree::from_nested_svgtree_with_cache(&self.svg_tree, opt, cache, fontdb)
-            .map_err(FFramesError::ParserError)
+        let mut convert = |svgr: &Self| {
+            usvgr::Tree::from_nested_svgtree_with_cache(&svgr.svg_tree, opt, cache, fontdb)
+                .map_err(FFramesError::ParserError)
+        };
+        let Some(prepared) = crate::pin::prepare_pins(&mut self.svg_tree.nodes) else {
+            return convert(&self);
+        };
+        if prepared.measures() {
+            let stash = prepared.prune(&mut self.svg_tree.nodes);
+            let tree = convert(&self)?;
+            stash.restore(&mut self.svg_tree.nodes);
+            crate::pin::place_pins(Some(&tree), &mut self.svg_tree.nodes);
+        } else {
+            crate::pin::place_pins(None, &mut self.svg_tree.nodes);
+        }
+        convert(&self)
     }
 
     #[cfg(any(not(feature = "compile-time-svgtree"), target_arch = "wasm32"))]

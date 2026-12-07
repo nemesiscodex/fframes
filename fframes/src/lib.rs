@@ -121,6 +121,7 @@ mod frame;
 mod lottie;
 mod media_provider;
 mod named_range;
+mod pin;
 mod scenes;
 mod shader;
 mod svgr;
@@ -138,11 +139,13 @@ pub use renderer::*;
 
 // Methods that we are not pub use ::* should be declared here:
 pub mod animation;
+pub mod bounds;
 #[cfg(feature = "captions")]
 pub mod captions;
 pub mod diagnostics;
 pub mod error;
 pub mod log;
+pub mod overlaps;
 
 #[cfg(test)]
 mod tests;
@@ -169,6 +172,7 @@ pub use media::wgpu;
 pub use media::wgpu_layer::*;
 pub use media_provider::*;
 pub use named_range::*;
+pub use pin::*;
 pub use scenes::*;
 pub use shader::*;
 pub use svgr::*;
