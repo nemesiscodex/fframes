@@ -228,6 +228,22 @@ Choose checks that cover the change:
 When an encoded sample is needed, `F render Intro --draft` encodes one scene at half
 resolution. `F render` writes the full video for a requested final export.
 
+**Cached renders.** `F render --cache DIR` (also with a range or `--draft`) keeps every encoded
+segment in `DIR` and reuses the ones that did not change since an earlier render with the same
+`DIR`. Segments start on every scene's first frame and then every ~3 s, so a scene that only
+moved in time is reused too. Every frame is still built and hashed (its whole SVG tree with
+exact numbers, the pixels of its images, shader inputs); fonts, the fframes sources,
+`Cargo.lock`, FFmpeg, the encoder options, the size and the frame rate are part of every key,
+so any of them changing redraws everything. Only changed segments are drawn and encoded; the
+join and the audio are as in a plain render. It prints hits, misses and the time saved and
+writes `<output>.render-cache.json` (segment frames, scene, key, `hit`/`miss`/`uncached`). A
+frame the render builds differently than it hashed (state between frames, randomness, a clock)
+keeps its segment out of the cache (`uncached`, with a warning), and so do frames with
+`wgpu_layer` textures. Use it for review cuts. Make the cut you deliver with one plain render
+without `--cache`: the GPU is not bit exact between runs, so a cached cut joins segments drawn
+by different runs. Delete old entries with `find DIR -name '*.mp4' -mtime +14 -delete` (a hit
+updates the file's time).
+
 Before showing a finished video, run `F inspect --pops`: it renders every frame small and
 warns about pops, parts of the picture that change in one frame between still frames, like an
 element that appears, vanishes or jumps in front of another one instead of moving there. Each
@@ -281,7 +297,7 @@ times with commas.
 | `onion RANGE -n N` | see a movement's trajectory and easing |
 | `svg TIME` | read a frame's final SVG as text (positions, text, colors) |
 | `preview [TIME] [--paused] [--mute]` | real-time window with sound, for the user |
-| `render [RANGE] [-o out.mp4] [--draft]` | encode the video or a part of it (audio cut to match) |
+| `render [RANGE] [-o out.mp4] [--draft] [--cache DIR]` | encode the video or a part of it (audio cut to match); `--cache` reuses unchanged segments |
 | `audio analyze [RANGE] [--waveform w.png]` | loudness (LUFS), true peak, clipping, silence, per scene |
 | `audio at TIMES` | which sounds play at a moment, where in their file and how loud |
 | `audio render [RANGE] -o a.wav` | the mix as a WAV file |

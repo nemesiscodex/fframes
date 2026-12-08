@@ -1,5 +1,5 @@
 use super::{
-    EncoderFrameRenderer, EncoderInput, FrameRenderer, FrameScheduler, RgbaFrameConverter,
+    EncoderFrameRenderer, EncoderInput, FrameRenderer, RgbaFrameConverter, SegmentPlan,
     SegmentWriter, VideoFrame, get_thread_count, render_backend::FFramesRenderBackend,
     renderer_error::RenderEncodingError,
 };
@@ -187,13 +187,6 @@ impl FFramesRenderBackend for CpuRenderingBackend {
         let frame_offset = frame_range.start;
 
         let video_size = &ctx.current_video_size;
-        let scheduler = FrameScheduler::new(
-            frame_range.len(),
-            self.concurrency,
-            render_options
-                .video_encoder_options
-                .min_segment_frames(ctx.time_base.fps),
-        );
         let writer = SegmentWriter::new(
             directory,
             extension.to_string_lossy().as_ref(),
@@ -210,6 +203,18 @@ impl FFramesRenderBackend for CpuRenderingBackend {
             .and_then(|encoder| self.negotiate_encoder_input(&encoder))
             .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?;
         let writer = writer.with_encoder_input(encoder_input);
+        let plan = SegmentPlan::prepare(
+            video,
+            ctx,
+            render_options,
+            usvg_options,
+            font_db,
+            &writer,
+            std::any::type_name::<Self>(),
+            TVideo::BACKGROUND_COLOR,
+            &logger,
+        )?;
+        let scheduler = plan.scheduler(self.concurrency);
         let failed = AtomicBool::new(false);
         let svgr_images = SvgrImages::new(self.svgr_rasterizer());
 
@@ -248,6 +253,7 @@ impl FFramesRenderBackend for CpuRenderingBackend {
                     ),
                     ctx,
                 )?;
+                plan.check_frame(claim, &svg);
 
                 let rtree = svg.into_svg_tree(usvg_options, &mut converter_cache, font_db)?;
 
@@ -289,9 +295,12 @@ impl FFramesRenderBackend for CpuRenderingBackend {
                 .collect::<FFramesRendererResult<Vec<_>>>()
         })?;
 
-        let files = writer
-            .finish()
-            .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?;
+        let files = plan.finish(
+            writer
+                .finish_segments()
+                .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?,
+            output,
+        )?;
 
         unsafe {
             concatenator::concat_video_files_with_audio(

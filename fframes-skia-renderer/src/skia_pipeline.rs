@@ -2,8 +2,8 @@ use crate::frame_export::Rendered;
 use crate::{SkiaBackend, SkiaCacheConfig, SkiaEncoderFrameRenderer, SkiaFrameExport};
 use fframes::get_thread_count;
 use fframes::{
-    AudioTimelineSamples, FFramesContext, FrameClaim, FrameScheduler, RenderOptions,
-    ResolvedRenderingTimeline, SegmentWriter, TextCache, Video, VideoDecodersWorker, usvgr,
+    AudioTimelineSamples, FFramesContext, FrameClaim, RenderOptions, ResolvedRenderingTimeline,
+    SegmentPlan, SegmentWriter, TextCache, Video, VideoDecodersWorker, usvgr,
 };
 use fframes::{FFramesLogger, FFramesRendererError, FFramesRendererResult, concatenator};
 use std::path::Path;
@@ -119,7 +119,7 @@ impl BufferPool {
 /// hardware frames the encoder reads on the GPU, YUV planes converted on the GPU, or RGBA
 /// the encoder threads convert.
 ///
-/// The [`FrameScheduler`] gives every generator a contiguous range of frames that is
+/// The [`fframes::FrameScheduler`] gives every generator a contiguous range of frames that is
 /// encoded as a separate segment, the segments are concatenated with the audio at the end.
 pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: SkiaBackend>(
     Pipeline {
@@ -193,14 +193,24 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: 
     // video frames when only a range is rendered.
     let frame_range = render_options.output_frame_range(ctx.duration_in_frames);
     let frame_offset = frame_range.start;
-    let scheduler = FrameScheduler::new(
-        frame_range.len(),
-        generators,
-        render_options
-            .video_encoder_options
-            .min_segment_frames(ctx.time_base.fps),
-    );
     let writer = writer.with_encoder_input(encoder_input);
+    let plan = SegmentPlan::prepare(
+        video,
+        ctx,
+        render_options,
+        usvg_options,
+        font_db,
+        &writer,
+        &format!("{} {frame_export:?}", std::any::type_name::<TBackend>()),
+        fframes::Color::rgba(
+            background_color.r(),
+            background_color.g(),
+            background_color.b(),
+            background_color.a(),
+        ),
+        &logger,
+    )?;
+    let scheduler = plan.scheduler(generators);
 
     #[cfg(feature = "debug")]
     let metrics = crate::metrics::PipelineMetrics::new(generators, gpu_contexts, workers);
@@ -233,7 +243,7 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: 
         for worker in 0..scheduler.workers() {
             let tree_sender = tree_sender.clone();
             let (scheduler, failed, svgr_images) = (&scheduler, &failed, &svgr_images);
-            let writer = &writer;
+            let (writer, plan) = (&writer, &plan);
             #[cfg(feature = "debug")]
             let metrics = metrics.generator_metrics.clone();
             handles.push(scope.spawn(move || {
@@ -243,6 +253,7 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: 
                         video,
                         scheduler,
                         writer,
+                        plan,
                         frame_offset,
                         usvg_options,
                         font_db,
@@ -325,9 +336,12 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: 
     #[cfg(feature = "debug")]
     metrics.print_stats();
 
-    let files = writer
-        .finish()
-        .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?;
+    let files = plan.finish(
+        writer
+            .finish_segments()
+            .map_err(|err| FFramesRendererError::RenderChunkError(0, err))?,
+        output,
+    )?;
 
     unsafe {
         concatenator::concat_video_files_with_audio(
@@ -349,8 +363,9 @@ pub(crate) fn render<'p, 'a, 'media: 'a, TVideo: Video + Sync + Send, TBackend: 
 fn generate_frames<'a, 'media: 'a, TVideo: Video + Sync + Send>(
     worker: usize,
     video: &'a TVideo,
-    scheduler: &FrameScheduler,
+    scheduler: &fframes::FrameScheduler,
     writer: &SegmentWriter,
+    plan: &SegmentPlan,
     frame_offset: usize,
     usvg_options: &'a usvgr::Options<'a>,
     font_db: &'a usvgr::fontdb::Database,
@@ -395,11 +410,9 @@ fn generate_frames<'a, 'media: 'a, TVideo: Video + Sync + Send>(
         );
 
         // Direct path: Svgr -> usvgr::Tree (no string serialization, no Dom parsing)
-        let tree = fframes::render_frame_guarded(video, frame, ctx)?.into_svg_tree(
-            usvg_options,
-            &mut converter_cache,
-            font_db,
-        )?;
+        let svgr = fframes::render_frame_guarded(video, frame, ctx)?;
+        plan.check_frame(claim, &svgr);
+        let tree = svgr.into_svg_tree(usvg_options, &mut converter_cache, font_db)?;
 
         #[cfg(feature = "debug")]
         {
