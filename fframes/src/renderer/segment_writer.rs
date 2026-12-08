@@ -177,6 +177,11 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
         &self.input
     }
 
+    /// The extension of the segment files, the output's.
+    pub(crate) fn extension(&self) -> &str {
+        &self.extension
+    }
+
     fn segment_path(&self, segment: usize) -> PathBuf {
         self.directory
             .join(format!("{segment:010}.{}", self.extension))
@@ -404,6 +409,15 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
 
     /// The finished segment files in timeline order.
     pub fn finish(self) -> RenderEncodingResult<Vec<PathBuf>> {
+        Ok(self
+            .finish_segments()?
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect())
+    }
+
+    /// The finished segment files in timeline order, each with its first output frame.
+    pub fn finish_segments(self) -> RenderEncodingResult<Vec<(usize, PathBuf)>> {
         if !self.open.lock().unwrap().is_empty() {
             return Err(RenderEncodingError::Internal(
                 "some video segments did not receive all of their frames".to_owned(),
@@ -412,6 +426,6 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
 
         let mut finished = self.finished.into_inner().unwrap();
         finished.sort_by_key(|(segment, _)| *segment);
-        Ok(finished.into_iter().map(|(_, path)| path).collect())
+        Ok(finished)
     }
 }

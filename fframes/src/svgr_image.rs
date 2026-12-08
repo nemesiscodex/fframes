@@ -33,6 +33,9 @@ pub trait SvgrRasterizer: Sync {
 pub struct SvgrImages<'a> {
     rasterizer: Option<Box<dyn SvgrRasterizer + 'a>>,
     static_images: Mutex<lru::LruCache<(u64, u32, u32), ImageData<'static>>>,
+    /// Instead of pixels, `render_svgr` returns an image that names the content of the
+    /// tree, for the keys of a render cache (`segment_cache`).
+    content_keys: bool,
 }
 
 /// What [`SvgrImages::enter`] makes available to the thread.
@@ -54,6 +57,17 @@ impl<'a> SvgrImages<'a> {
         Self {
             rasterizer,
             static_images: Mutex::new(lru::LruCache::new(STATIC_IMAGES)),
+            content_keys: false,
+        }
+    }
+
+    /// Images that stand for the content of each tree instead of its pixels: a 1x1 image
+    /// whose id is the hash of the tree and the requested size. Frames rendered with them
+    /// hash like the frames the render draws, without rasterizing anything.
+    pub(crate) fn for_content_keys() -> Self {
+        Self {
+            content_keys: true,
+            ..Self::new(None)
         }
     }
 
@@ -87,6 +101,11 @@ impl<'a> SvgrImages<'a> {
 impl Scope<'_> {
     fn render(&self, svgr: Svgr<'_>, width: u32, height: u32) -> Option<ImageData<'static>> {
         let images = self.images;
+        if images.content_keys {
+            return Some(crate::renderer::segment_cache::content_key_image(
+                &svgr, width, height,
+            ));
+        }
         let rasterizer = images.rasterizer.as_deref()?;
         let key = static_hash(&svgr).map(|hash| (hash, width, height));
         let cached = |key| {

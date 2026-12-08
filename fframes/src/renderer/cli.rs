@@ -170,6 +170,11 @@ pub struct RenderArgs {
     /// Fast low quality preview: half resolution (unless --scale) and fastest encoder preset.
     #[arg(long)]
     pub draft: bool,
+    /// Keep the encoded segments in this directory and reuse the ones whose frames did not
+    /// change since an earlier render with it. Every frame is still built and hashed; only
+    /// changed segments are drawn and encoded. Writes `<output>.render-cache.json`.
+    #[arg(long, value_name = "DIR")]
+    pub cache: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -847,6 +852,32 @@ struct RenderResult {
     width: usize,
     height: usize,
     elapsed_seconds: f32,
+    /// The manifest of a render with `--cache`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache: Option<serde_json::Value>,
+}
+
+/// One line about a cached render, from its manifest.
+fn cache_summary(manifest: &serde_json::Value, path: &Path) -> String {
+    let count = |key: &str| manifest[key].as_u64().unwrap_or(0);
+    let saved = match manifest["estimated_seconds_saved"].as_f64() {
+        _ if count("frames_reused") == 0 => "nothing reused".to_owned(),
+        Some(seconds) => format!("~{seconds:.1}s saved"),
+        None => "time saved not measured yet".to_owned(),
+    };
+    format!(
+        "render cache: {} hits, {} misses, {} uncached of {} segments; {} frames reused, {} drawn; \
+         hashing {:.1}s, drawing {:.1}s; {saved} ({})",
+        count("hits"),
+        count("misses"),
+        count("uncached"),
+        count("segments_total"),
+        count("frames_reused"),
+        count("frames_drawn"),
+        manifest["hash_seconds"].as_f64().unwrap_or(0.0),
+        manifest["draw_seconds"].as_f64().unwrap_or(0.0),
+        path.display()
+    )
 }
 
 fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
@@ -881,7 +912,22 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
 
     let output = args.output.unwrap_or_else(|| PathBuf::from("out.mp4"));
     ensure_parent(&output)?;
+    let manifest_path = super::render_cache_manifest_path(&output);
+    if args.cache.is_some() {
+        // a stale manifest must not describe this render if it fails
+        let _ = std::fs::remove_file(&manifest_path);
+    }
+    options.render_cache = args.cache;
     super::render(&output, video, backend, &options).map_err(err)?;
+
+    let cache = options
+        .render_cache
+        .as_ref()
+        .and_then(|_| std::fs::read_to_string(&manifest_path).ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    if let (Some(manifest), false) = (&cache, json) {
+        eprintln!("{}", cache_summary(manifest, &manifest_path));
+    }
 
     let size = crate::VideoSize::new_scaled(V::WIDTH, V::HEIGHT, options.scale_resolution);
     let result = RenderResult {
@@ -892,6 +938,7 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
         width: size.width,
         height: size.height,
         elapsed_seconds: started.elapsed().as_secs_f32(),
+        cache,
     };
     print(json, &result, || {
         format!(
@@ -2063,6 +2110,14 @@ mod tests {
             cli.command,
             Some(Command::Render(RenderArgs { draft: true, .. }))
         ));
+
+        let cli =
+            Cli::<NoArgs>::try_parse_from(["video", "render", "--cache", "cache/render"]).unwrap();
+        let Some(Command::Render(RenderArgs { cache, range, .. })) = cli.command else {
+            panic!("not a render: {:?}", cli.command);
+        };
+        assert_eq!(cache.as_deref(), Some(Path::new("cache/render")));
+        assert_eq!(range, None);
 
         let cli = Cli::<NoArgs>::try_parse_from(["video"]).unwrap();
         assert!(cli.command.is_none());

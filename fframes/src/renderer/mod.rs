@@ -38,6 +38,10 @@ pub use scheduler::*;
 
 mod segment_writer;
 pub use segment_writer::*;
+pub mod segment_cache;
+pub use segment_cache::{
+    SegmentPlan, cache_segment_frames, cache_segments, render_cache_manifest_path,
+};
 mod frame_guard;
 pub use frame_guard::*;
 
