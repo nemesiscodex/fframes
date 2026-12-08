@@ -57,6 +57,10 @@ pub struct RenderOptions<'a, 'media> {
     pub frame_range: Option<std::ops::Range<usize>>,
     /// Master bus of the audio mix: limiter, master gain and de-click fades.
     pub audio_mix: crate::AudioMixOptions,
+    /// Keeps the encoded segments of the video in this directory and reuses the ones whose
+    /// frames did not change since an earlier render, see [`super::segment_cache`]. `None`
+    /// renders every frame.
+    pub render_cache: Option<PathBuf>,
 }
 
 impl RenderOptions<'_, '_> {
@@ -95,6 +99,7 @@ impl Default for RenderOptions<'_, '_> {
             tmp_files_directory: None,
             frame_range: None,
             audio_mix: crate::AudioMixOptions::default(),
+            render_cache: None,
         }
     }
 }

@@ -16,48 +16,90 @@ pub struct FrameClaim {
 /// the Skia pipeline encodes up to 1.5 segments per thread at once.
 const MAX_SEGMENTS: usize = 128;
 
-/// The segments a timeline is encoded in. They depend only on the number of frames and
-/// `min_segment_frames`, never on the number of workers or on how fast they go.
-#[derive(Debug, Clone, Copy)]
+/// The length of the segments [`FrameScheduler::new`] cuts `total_frames` into: at most
+/// `MAX_SEGMENTS` of them, each a multiple of `min_segment_frames`. A last segment shorter
+/// than the minimum joins the one before it.
+fn uniform_segments(total_frames: usize, min_segment_frames: usize) -> Vec<std::ops::Range<usize>> {
+    let length = total_frames
+        .div_ceil(MAX_SEGMENTS)
+        .next_multiple_of(min_segment_frames)
+        .max(min_segment_frames);
+    let count = if total_frames % length >= min_segment_frames {
+        total_frames.div_ceil(length)
+    } else {
+        total_frames / length
+    }
+    .max(1);
+
+    (0..count)
+        .map(|index| {
+            let end = if index + 1 == count {
+                total_frames
+            } else {
+                (index + 1) * length
+            };
+            index * length..end
+        })
+        .collect()
+}
+
+/// The segments a timeline is encoded in. They are fixed before rendering starts, never
+/// depending on the number of workers or on how fast they go.
+///
+/// The scheduler hands out frames in its own contiguous numbering (`0..total_frames`, the
+/// segments one after the other) and maps them back to the output frames of each segment,
+/// so it can render segments that do not touch each other: the ones a render cache does not
+/// have (see `segment_cache`).
+#[derive(Debug, Clone)]
 struct Segments {
     total_frames: usize,
-    /// The length of every segment but the last, a multiple of `min_segment_frames`.
-    length: usize,
-    count: usize,
+    /// The first scheduler frame of every segment, ascending, the first one 0.
+    starts: Vec<usize>,
+    /// The first output frame of every segment.
+    output_starts: Vec<usize>,
 }
 
 impl Segments {
-    fn new(total_frames: usize, min_segment_frames: usize) -> Self {
-        let length = total_frames
-            .div_ceil(MAX_SEGMENTS)
-            .next_multiple_of(min_segment_frames)
-            .max(min_segment_frames);
-        // a last segment shorter than the minimum joins the one before it
-        let count = if total_frames % length >= min_segment_frames {
-            total_frames.div_ceil(length)
-        } else {
-            total_frames / length
+    fn from_ranges(ranges: &[std::ops::Range<usize>]) -> Self {
+        let mut starts = Vec::with_capacity(ranges.len());
+        let mut total_frames = 0;
+        for range in ranges {
+            starts.push(total_frames);
+            total_frames += range.len();
         }
-        .max(1);
 
         Self {
             total_frames,
-            length,
-            count,
+            starts,
+            output_starts: ranges.iter().map(|range| range.start).collect(),
         }
+    }
+
+    fn count(&self) -> usize {
+        self.starts.len()
     }
 
     /// The segment `frame` is in.
     fn index(&self, frame: usize) -> usize {
-        (frame / self.length).min(self.count - 1)
+        self.starts
+            .partition_point(|start| *start <= frame)
+            .saturating_sub(1)
+            .min(self.count().saturating_sub(1))
     }
 
     /// The first frame of segment `index`, the end of the timeline past the last segment.
     fn start(&self, index: usize) -> usize {
-        if index < self.count {
-            index * self.length
-        } else {
-            self.total_frames
+        self.starts.get(index).copied().unwrap_or(self.total_frames)
+    }
+
+    /// The output frame and segment id of scheduler frame `frame`.
+    fn claim(&self, frame: usize, last_in_segment: bool) -> FrameClaim {
+        let index = self.index(frame);
+        let output_start = self.output_starts[index];
+        FrameClaim {
+            segment: output_start,
+            frame: output_start + frame - self.starts[index],
+            last_in_segment,
         }
     }
 }
@@ -79,11 +121,7 @@ impl Slot {
             let frame = self.next;
             self.next += 1;
             let index = segments.index(frame);
-            FrameClaim {
-                segment: segments.start(index),
-                frame,
-                last_in_segment: self.next == segments.start(index + 1),
-            }
+            segments.claim(frame, self.next == segments.start(index + 1))
         })
     }
 
@@ -95,14 +133,9 @@ impl Slot {
         }
         let first = segments.start(segments.index(self.next) + 1);
         let last = segments.start(segments.index(self.end - 1));
-        (first <= last)
-            .then(|| align(self.next + self.remaining() / 2, segments.length).clamp(first, last))
+        let middle = self.next + self.remaining() / 2;
+        (first <= last).then(|| segments.start(segments.index(middle)).clamp(first, last))
     }
-}
-
-/// `frame` rounded down to a multiple of `step`.
-fn align(frame: usize, step: usize) -> usize {
-    frame - frame % step
 }
 
 /// Distributes the frames of a video between rendering workers.
@@ -133,20 +166,28 @@ pub struct FrameScheduler {
 
 impl FrameScheduler {
     pub fn new(total_frames: usize, workers: usize, min_segment_frames: usize) -> Self {
-        let segments = Segments::new(total_frames, min_segment_frames.max(1));
+        Self::for_segments(
+            &uniform_segments(total_frames, min_segment_frames.max(1)),
+            workers,
+        )
+    }
+
+    /// Renders exactly these segments of output frames, each encoded separately. They are
+    /// in ascending order and do not overlap, but may leave gaps: the frames of a gap are
+    /// not rendered.
+    pub fn for_segments(segments: &[std::ops::Range<usize>], workers: usize) -> Self {
+        let segments = Segments::from_ranges(segments);
+        let count = segments.count();
         let workers = workers.max(1);
         // workers without an initial run of segments only help the others
-        let runs = workers.min(segments.count);
+        let runs = workers.min(count);
 
         let slots = (0..workers)
             .map(|worker| {
                 let (first, last) = if worker < runs {
-                    (
-                        segments.count * worker / runs,
-                        segments.count * (worker + 1) / runs,
-                    )
+                    (count * worker / runs, count * (worker + 1) / runs)
                 } else {
-                    (segments.count, segments.count)
+                    (count, count)
                 };
                 Mutex::new(Slot {
                     next: segments.start(first),
@@ -244,6 +285,63 @@ mod tests {
             frames.iter().filter(|claim| claim.last_in_segment).count(),
             1
         );
+    }
+
+    #[test]
+    fn uniform_layout_is_unchanged() {
+        // the layout plain renders had before segments could be listed: 7597 frames at
+        // 24 fps cut into 72 frame segments; a tail shorter than 24 joins the last one
+        let segments = super::uniform_segments(7597, 24);
+        assert_eq!(segments.len(), 106);
+        assert!(segments[..105].iter().all(|range| range.len() == 72));
+        assert_eq!(segments[105], 7560..7597);
+        assert_eq!(
+            super::uniform_segments(100, 24),
+            vec![0..24, 24..48, 48..72, 72..100]
+        );
+        assert_eq!(super::uniform_segments(3, 24), vec![0..3]);
+    }
+
+    #[test]
+    fn listed_segments_with_gaps_render_only_their_frames() {
+        let listed = [0..5, 20..27, 27..28, 90..100];
+        for workers in [1, 2, 3, 8] {
+            let scheduler = FrameScheduler::new(0, workers, 1);
+            assert_eq!(scheduler.claim(0), None);
+
+            let scheduler = FrameScheduler::for_segments(&listed, workers);
+            let mut segments: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut last = BTreeMap::new();
+            let mut done = vec![false; workers];
+            while done.iter().any(|done| !done) {
+                for (worker, done) in done.iter_mut().enumerate() {
+                    match scheduler.claim(worker) {
+                        Some(claim) => {
+                            segments.entry(claim.segment).or_default().push(claim.frame);
+                            if claim.last_in_segment {
+                                assert!(last.insert(claim.segment, claim.frame).is_none());
+                            }
+                        }
+                        None => *done = true,
+                    }
+                }
+            }
+
+            let expected: BTreeMap<usize, Vec<usize>> = listed
+                .iter()
+                .map(|range| (range.start, range.clone().collect()))
+                .collect();
+            for frames in segments.values_mut() {
+                frames.sort_unstable();
+            }
+            assert_eq!(segments, expected, "{workers} workers");
+            for range in &listed {
+                assert_eq!(last[&range.start], range.end - 1);
+            }
+        }
+
+        let none = FrameScheduler::for_segments(&[], 4);
+        assert_eq!(none.claim(2), None);
     }
 
     #[test]

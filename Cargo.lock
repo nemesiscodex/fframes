@@ -1224,6 +1224,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "siphasher",
  "svgr",
  "svgr-macro",
  "ttf-parser",
