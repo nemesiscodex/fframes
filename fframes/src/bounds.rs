@@ -110,6 +110,10 @@ pub struct ElementBounds {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) owner: Option<usize>,
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) subtree_end: usize,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fill_opacity: f32,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) masked: bool,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) painted: bool,
@@ -227,11 +231,40 @@ impl FrameBounds {
 
     /// Looks up the single element with SVG `id == name`.
     pub fn get(&self, name: &str) -> Result<&ElementBounds, LookupError> {
+        self.find(name).map(|index| &self.elements[index])
+    }
+
+    pub(crate) fn find(&self, name: &str) -> Result<usize, LookupError> {
         match self.by_name.get(name) {
             None => Err(LookupError::Missing),
-            Some(&NameSlot::One(index)) => Ok(&self.elements[index]),
+            Some(&NameSlot::One(index)) => Ok(index),
             Some(&NameSlot::Many(count)) => Err(LookupError::Ambiguous { count }),
         }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn is_within(&self, index: usize, ancestor: usize) -> bool {
+        (ancestor..self.elements[ancestor].subtree_end).contains(&index)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn painted_parts<'a>(
+        &'a self,
+        index: usize,
+        skip_group: impl Fn(usize) -> bool + 'a,
+    ) -> impl Iterator<Item = usize> + 'a {
+        let mut skip_until = index;
+        (index..self.elements[index].subtree_end).filter(move |&at| {
+            let element = &self.elements[at];
+            if at < skip_until {
+                return false;
+            }
+            if at != index && element.kind == ElementKind::Group && skip_group(at) {
+                skip_until = element.subtree_end;
+                return false;
+            }
+            element.kind != ElementKind::Group && element.painted
+        })
     }
 }
 
@@ -289,10 +322,17 @@ fn clip_box(transform: usvgr::Transform, clip: &usvgr::ClipPath) -> Option<Bound
     }
 }
 
-fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, bool, Option<Bounds>) {
+fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, f32, bool, Option<Bounds>) {
+    // A 2-verb path (e.g. `<line>`) has zero interior area even if `fill="none"` was omitted.
+    let fill_opacity = if path.data().verbs().len() > 2 {
+        path.fill().map_or(0., |fill| fill.opacity().get())
+    } else {
+        0.
+    };
     (
         ElementKind::Shape,
         paint_opacity(path.fill(), path.stroke()),
+        fill_opacity,
         path.visibility() == usvgr::Visibility::Visible,
         Some(path.abs_stroke_bounding_box().into()),
     )
@@ -313,13 +353,16 @@ impl<'t> Walk<'t, '_> {
         let name: Option<Box<str>> = (!id.is_empty()).then(|| Box::from(id));
         let named = name.is_some();
         let abs_transform = node.abs_transform();
-        let (kind, own_opacity, visible, bounds) = match node {
-            usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
+        let (kind, own_opacity, own_fill, visible, bounds) = match node {
+            usvgr::Node::Group(group) => {
+                (ElementKind::Group, group.opacity().get(), 0., true, None)
+            }
             usvgr::Node::Path(path) => leaf_path(path),
             usvgr::Node::FastShape(shape) => leaf_path(shape.path()),
             usvgr::Node::Image(image) => (
                 ElementKind::Image,
                 1.,
+                0.,
                 image.visibility() == usvgr::Visibility::Visible,
                 Some(image.abs_bounding_box().into()),
             ),
@@ -334,6 +377,7 @@ impl<'t> Walk<'t, '_> {
                 (
                     ElementKind::Text,
                     opacity,
+                    0.,
                     visible,
                     Some(text.abs_bounding_box().into()),
                 )
@@ -365,6 +409,10 @@ impl<'t> Walk<'t, '_> {
             parent: inherited.parent,
             #[cfg(not(target_arch = "wasm32"))]
             owner: inherited.owner,
+            #[cfg(not(target_arch = "wasm32"))]
+            subtree_end: index + 1,
+            #[cfg(not(target_arch = "wasm32"))]
+            fill_opacity: inherited.opacity * own_fill,
             #[cfg(not(target_arch = "wasm32"))]
             masked: inherited.masked,
             #[cfg(not(target_arch = "wasm32"))]
@@ -421,7 +469,7 @@ impl<'t> Walk<'t, '_> {
             #[cfg(not(target_arch = "wasm32"))]
             masked: inherited.masked || group.mask().is_some(),
         };
-        let _ = named;
+        let _ = (named, own_fill);
         let child_boxes = self.children(group, &child_inherited);
 
         let group_bounds = child_boxes
@@ -433,9 +481,15 @@ impl<'t> Walk<'t, '_> {
         } else {
             child_boxes.all_visible
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let subtree_end = self.elements.len();
         let element = &mut self.elements[index];
         element.bounds = group_bounds;
         element.visible_bounds = group_visible;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            element.subtree_end = subtree_end;
+        }
 
         if own_opacity < MIN_OPACITY {
             GroupBoxes {
