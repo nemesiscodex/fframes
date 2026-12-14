@@ -11,6 +11,7 @@
 //! ```ignore
 //! let (pixels, diagnostics) = fframes::diagnostics::collect(|| previewer.render(frame));
 //! ```
+use crate::bounds::Bounds;
 use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -57,14 +58,53 @@ pub enum Diagnostic {
     EmptyFrame,
     /// `render_frame` panicked.
     Panic { message: String },
+    /// Two texts overlap by their glyph-contour boxes (`inspect --overlaps`).
+    TextOverText {
+        a: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        a_owner: Option<String>,
+        b: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        b_owner: Option<String>,
+        bounds: Bounds,
+    },
+    /// A text's glyph-contour boxes enter a keep-out zone (`inspect --zone`).
+    TextInZone {
+        text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner: Option<String>,
+        zone: String,
+        bounds: Bounds,
+    },
 }
 
 impl Diagnostic {
     /// Identity of a finding across frames: the same text moving around is one finding.
     pub fn group_key(&self) -> String {
+        let owned = |text: &str, owner: &Option<String>| match owner {
+            Some(owner) => format!("{owner}/{text}"),
+            None => text.to_owned(),
+        };
         match self {
             Diagnostic::TextClipped { text, .. } => format!("text_clipped:{text}"),
             Diagnostic::TextOffCanvas { text, .. } => format!("text_off_canvas:{text}"),
+            Diagnostic::TextOverText {
+                a,
+                a_owner,
+                b,
+                b_owner,
+                ..
+            } => {
+                let (left, right) = (owned(a, a_owner), owned(b, b_owner));
+                if left <= right {
+                    format!("text_over_text:{left}\0{right}")
+                } else {
+                    format!("text_over_text:{right}\0{left}")
+                }
+            }
+            Diagnostic::TextInZone {
+                text, owner, zone, ..
+            } => format!("text_in_zone:{zone}:{}", owned(text, owner)),
             other => other.to_string(),
         }
     }
@@ -79,7 +119,9 @@ impl Diagnostic {
             Diagnostic::MissingFont { .. }
             | Diagnostic::TextClipped { .. }
             | Diagnostic::EmptyFrame
-            | Diagnostic::RendererWarning { .. } => Severity::Warning,
+            | Diagnostic::RendererWarning { .. }
+            | Diagnostic::TextOverText { .. }
+            | Diagnostic::TextInZone { .. } => Severity::Warning,
             Diagnostic::TextOffCanvas { .. } => Severity::Info,
         }
     }
@@ -113,6 +155,44 @@ impl std::fmt::Display for Diagnostic {
             }
             Diagnostic::EmptyFrame => write!(f, "frame is empty"),
             Diagnostic::Panic { message } => write!(f, "render_frame panicked: {message}"),
+            Diagnostic::TextOverText {
+                a,
+                a_owner,
+                b,
+                b_owner,
+                bounds,
+            } => {
+                let label = |text: &str, owner: &Option<String>| match owner {
+                    Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
+                    None => format!("text \"{text}\""),
+                };
+                write!(
+                    f,
+                    "{} and {} overlap by glyph boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
+                    label(a, a_owner),
+                    label(b, b_owner),
+                    bounds.x,
+                    bounds.y,
+                    bounds.width,
+                    bounds.height
+                )
+            }
+            Diagnostic::TextInZone {
+                text,
+                owner,
+                zone,
+                bounds,
+            } => {
+                let label = match owner {
+                    Some(owner) => format!("text \"{text}\" (in \"{owner}\")"),
+                    None => format!("text \"{text}\""),
+                };
+                write!(
+                    f,
+                    "{label} is in zone \"{zone}\" by glyph boxes (x={:.0} y={:.0} w={:.0} h={:.0})",
+                    bounds.x, bounds.y, bounds.width, bounds.height
+                )
+            }
         }
     }
 }

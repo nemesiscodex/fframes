@@ -144,6 +144,7 @@ pub mod captions;
 pub mod diagnostics;
 pub mod error;
 pub mod log;
+pub mod overlaps;
 
 #[cfg(test)]
 mod tests;

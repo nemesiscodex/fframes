@@ -105,6 +105,16 @@ pub struct ElementBounds {
     bounds: Bounds,
     visible_bounds: Option<Bounds>,
     opacity: f32,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) parent: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) owner: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) masked: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) painted: bool,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) clip: Option<Bounds>,
 }
 
 impl ElementBounds {
@@ -172,16 +182,30 @@ pub struct FrameBounds {
 impl FrameBounds {
     /// Walks `tree` once and collects every element's bounds.
     pub fn from_tree(tree: &usvgr::Tree) -> Self {
+        Self::build(tree, &mut |_, _| {})
+    }
+
+    pub(crate) fn build<'t>(
+        tree: &'t usvgr::Tree,
+        visit: &mut dyn FnMut(usize, &'t usvgr::Node),
+    ) -> Self {
         let mut walk = Walk {
             elements: Vec::with_capacity(tree.root().children().len().max(64)),
             by_name: HashMap::new(),
             canvas: tree.view_box().rect.to_rect().into(),
+            visit,
         };
         walk.children(
             tree.root(),
             &Inherited {
                 opacity: 1.,
                 clip: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                parent: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                owner: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                masked: false,
             },
         );
         Self {
@@ -214,12 +238,19 @@ impl FrameBounds {
 struct Inherited {
     opacity: f32,
     clip: Option<Bounds>,
+    #[cfg(not(target_arch = "wasm32"))]
+    parent: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    owner: Option<usize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    masked: bool,
 }
 
-struct Walk {
+struct Walk<'t, 'v> {
     elements: Vec<ElementBounds>,
     by_name: HashMap<Box<str>, NameSlot>,
     canvas: Bounds,
+    visit: &'v mut dyn FnMut(usize, &'t usvgr::Node),
 }
 
 #[derive(Default, Clone, Copy)]
@@ -243,7 +274,7 @@ fn has_geometry(bounds: &Bounds) -> bool {
     bounds.width > 0. || bounds.height > 0.
 }
 
-fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
+pub(crate) fn paint_opacity(fill: Option<&usvgr::Fill>, stroke: Option<&usvgr::Stroke>) -> f32 {
     let fill = fill.map_or(0., |fill| fill.opacity().get());
     let stroke = stroke.map_or(0., |stroke| stroke.opacity().get());
     fill.max(stroke)
@@ -267,8 +298,8 @@ fn leaf_path(path: &usvgr::Path) -> (ElementKind, f32, bool, Option<Bounds>) {
     )
 }
 
-impl Walk {
-    fn children(&mut self, group: &usvgr::Group, inherited: &Inherited) -> GroupBoxes {
+impl<'t> Walk<'t, '_> {
+    fn children(&mut self, group: &'t usvgr::Group, inherited: &Inherited) -> GroupBoxes {
         let mut boxes = GroupBoxes::default();
         for node in group.children() {
             boxes.merge(self.node(node, inherited));
@@ -276,10 +307,11 @@ impl Walk {
         boxes
     }
 
-    fn node(&mut self, node: &usvgr::Node, inherited: &Inherited) -> GroupBoxes {
+    fn node(&mut self, node: &'t usvgr::Node, inherited: &Inherited) -> GroupBoxes {
         let index = self.elements.len();
         let id = node.id();
         let name: Option<Box<str>> = (!id.is_empty()).then(|| Box::from(id));
+        let named = name.is_some();
         let abs_transform = node.abs_transform();
         let (kind, own_opacity, visible, bounds) = match node {
             usvgr::Node::Group(group) => (ElementKind::Group, group.opacity().get(), true, None),
@@ -329,11 +361,26 @@ impl Walk {
             bounds: bounds.filter(|_| finite).unwrap_or(empty),
             visible_bounds: None,
             opacity,
+            #[cfg(not(target_arch = "wasm32"))]
+            parent: inherited.parent,
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: inherited.owner,
+            #[cfg(not(target_arch = "wasm32"))]
+            masked: inherited.masked,
+            #[cfg(not(target_arch = "wasm32"))]
+            painted: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            clip: inherited.clip,
         });
+        (self.visit)(index, node);
 
         let usvgr::Node::Group(group) = node else {
             let element = &mut self.elements[index];
             let painted = finite && visible && opacity > 0. && has_geometry(&element.bounds);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                element.painted = painted;
+            }
             if painted {
                 let mut vis = element.bounds.intersect(&self.canvas);
                 if let Some(clip) = inherited.clip {
@@ -364,7 +411,17 @@ impl Walk {
             None => inherited.clip,
         };
 
-        let child_inherited = Inherited { opacity, clip };
+        let child_inherited = Inherited {
+            opacity,
+            clip,
+            #[cfg(not(target_arch = "wasm32"))]
+            parent: Some(index),
+            #[cfg(not(target_arch = "wasm32"))]
+            owner: if named { Some(index) } else { inherited.owner },
+            #[cfg(not(target_arch = "wasm32"))]
+            masked: inherited.masked || group.mask().is_some(),
+        };
+        let _ = named;
         let child_boxes = self.children(group, &child_inherited);
 
         let group_bounds = child_boxes
