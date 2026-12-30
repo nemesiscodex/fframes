@@ -360,7 +360,10 @@ Rules for `render_frame`:
 
 `timeline!` builds a keyframe animation once; `frame.animate(&anim)` samples it at the frame's
 time. Keyframes are `at <start> [=> <end> | , duration <d>], animate <from> => <to>, <easing>`.
-Values can be `f32`/`f64`, `Color`, or `Transform`.
+Use `i32` or `i64` for positions that should snap to whole pixels when one SVG unit maps
+to one output pixel. For example, `animate 0_i64 => 1000` lets a final spring end once
+every remaining swing rounds to pixel 1000. Use `f32`, `f64`, or `Transform` for subpixel
+motion. Timelines also support `Color`.
 
 ```rust
 use fframes::{Transform, animation::Easing};
@@ -837,9 +840,15 @@ See `examples/teej-podcast/src/main.rs`.
 | `inspect --overlaps [--zone x,y,w,h[:name]] [--check-overlap id[:allow]]` | also reports overlap facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a pinned, `about` or checked element over another named element that is not its target (share of the element's part boxes, from 2%), `about` elements further than `within` from their target or shown without it, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
 | `frame TIMES --overlaps [--zone ...] [--check-overlap ...]` | the frames with the facts of `inspect --overlaps` drawn over them: checked elements green (no fact) or red (named in one), targets blue and dashed with a line from their element, overlaps filled red, zones amber; lists the same facts |
 | `audio render/analyze/at` | WAV of the mix, loudness report and waveform, tracks playing at a time |
-| `preview [TIME] [--paused] [--mute]` | real-time GPU window (`fframes_native_player`), blocks until closed |
+| `preview [TIME] [--paused] [--mute] [--json]` | real-time GPU window (`fframes_native_player`), blocks until closed |
 
-Global flags: `--json` (one JSON document on stdout, JSON progress events on stderr),
+Always open the native preview with audio for the first cut and each revised video unless
+the user opts out. Start just before the change, even if the previous window has closed.
+For [live review](skills/fframes-video/SKILL.md#follow-live-preview-comments), run
+`just preview <example-name> --json`. Follow stdout while the user reviews the video.
+Handle each `fframes.review` line as it arrives and read the remaining output on exit.
+
+Global flags: `--json` (one JSON document on stdout, one line per review for `preview`, JSON progress events on stderr),
 `--scale 0.5`, `--renderer cpu|skia-cpu|gpu` (another backend for this run, see below),
 `-v` (the debug log of fframes on stderr: encoder options, fallbacks), `-vv` (also the info
 log of libav), `-vvv` (traces).
@@ -879,6 +888,25 @@ a scene name.
      the converted planes are read back;
   3. RGBA readback and conversion on the CPU for every other pixel format
      (`SkiaFrameExport::CpuConversion` forces it). The CPU backend always converts this way.
+
+  With `vulkan-video` and a hardware encoder, call `.gpu_video_frames(true)` on
+  the renderer to let Vulkan decoders share the device Skia and the encoder use.
+  The decoder keeps eligible NV12 frames in FFmpeg's pool.
+  Skia copies their planes into GPU textures and samples them as YUVA. This avoids a
+  download, conversion in swscale and upload for each source frame.
+
+  - The decoder retains single-image 8-bit NV12 with square pixels and concurrent
+    queue sharing. Other frames use CPU conversion. Shaders that need pixels can
+    download them with `GpuVideoFrame::pixels()`.
+  - Retained frames share a budget of 25% of device-local memory, capped at 2 GiB.
+    Each decoder reserves space for queued frames and frames being drawn. If the
+    budget or the pool fills up, new frames use CPU conversion until space is free.
+  - Skia uses centered bilinear chroma sampling. Sharp color edges can differ from
+    swscale's output. CPU conversion of decoded frames remains the default and
+    works with hardware encoding.
+  - Run `cargo test -p fframes_skia_renderer --features vulkan-video --test frame_export_vulkan_decode -- --nocapture`
+    to compare both paths. The tests report a skip without Vulkan Video H.264
+    encoding and decoding.
 
   A backend of your own implements
   `FFramesRenderBackend::negotiate_encoder_input` (a software format or
