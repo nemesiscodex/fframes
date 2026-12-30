@@ -437,15 +437,12 @@ fn ffmpeg_version() -> String {
 
 /// The content hash of every named image (`MediaProvider::populate_image_source`).
 fn named_image_keys(options: &usvgr::Options<'_>) -> HashMap<String, Key> {
-    options
-        .image_data
-        .map(|images| {
-            images
-                .iter()
-                .map(|(name, image)| (name.clone(), image_content_key(image)))
-                .collect()
-        })
-        .unwrap_or_default()
+    options.image_data.map_or_default(|images| {
+        images
+            .iter()
+            .map(|(name, image)| (name.clone(), image_content_key(image)))
+            .collect()
+    })
 }
 
 /// Everything besides the frames that decides the pixels and the encoding of a segment.
@@ -639,16 +636,13 @@ impl SegmentPlan {
         std::fs::create_dir_all(directory)?;
         let started = Instant::now();
 
-        let scene_starts: Vec<usize> = ctx
-            .scenes
-            .map(|scenes| {
-                scenes
-                    .timeline
-                    .iter()
-                    .map(|(frames, _, _)| frames.start)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let scene_starts: Vec<usize> = ctx.scenes.map_or_default(|scenes| {
+            scenes
+                .timeline
+                .iter()
+                .map(|(frames, _, _)| frames.start)
+                .collect()
+        });
         let length = cache_segment_frames(&render_options.video_encoder_options, fps);
         let video_segments = cache_segments(range.clone(), &scene_starts, length);
 
@@ -693,8 +687,7 @@ impl SegmentPlan {
                 let scene = ctx
                     .scenes_at(video_frames.start)
                     .last()
-                    .map(|(_, name)| crate::short_scene_name(name).to_owned())
-                    .unwrap_or_default();
+                    .map_or_default(|(_, name)| crate::short_scene_name(name).to_owned());
                 PlannedSegment {
                     frames,
                     key,

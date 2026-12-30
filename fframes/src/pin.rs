@@ -608,7 +608,7 @@ mod resolve {
         measured: Option<&usvgr::Tree>,
         nodes: &mut [Option<NestedNodeData<'_>>],
     ) {
-        let plan = measured.map(plan).unwrap_or_default();
+        let plan = measured.map_or_default(plan);
         apply(&plan, nodes);
     }
 

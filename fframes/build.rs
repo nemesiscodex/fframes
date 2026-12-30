@@ -85,6 +85,5 @@ fn rustc_version() -> String {
     std::process::Command::new(rustc)
         .arg("-vV")
         .output()
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default()
+        .map_or_default(|output| String::from_utf8_lossy(&output.stdout).into_owned())
 }
