@@ -3,8 +3,8 @@ use super::ffmpeg_helper::STEREO_CH_LAYOUT;
 use super::frame_export::EncoderInput;
 use super::pix_fmt::YuvMatrix;
 use super::renderer_error::{RenderEncodingError, RenderEncodingResult};
-use crate::ffmpeg_loggable_action;
 use crate::media::ffmpeg_sys_fframes::*;
+use crate::{FrameRate, ffmpeg_loggable_action};
 use std::ffi::CStr;
 use std::ffi::CString;
 
@@ -12,6 +12,33 @@ use std::ffi::CString;
 pub enum StreamVariant {
     Video,
     Audio,
+}
+
+/// With an integer rate the encoder and the muxer derive the frame rate on their own.
+#[derive(Clone, Copy)]
+pub(super) enum EncoderRate {
+    Integer(i32),
+    Explicit(FrameRate),
+}
+
+impl EncoderRate {
+    fn as_av_rate(self) -> AVRational {
+        match self {
+            Self::Integer(fps) => AVRational { num: fps, den: 1 },
+            Self::Explicit(rate) => AVRational {
+                num: rate.numerator(),
+                den: rate.denominator(),
+            },
+        }
+    }
+
+    fn time_base(self) -> AVRational {
+        let rate = self.as_av_rate();
+        AVRational {
+            num: rate.den,
+            den: rate.num,
+        }
+    }
 }
 
 struct AvDict(*mut AVDictionary);
@@ -169,20 +196,39 @@ fn default_codec_options(encoder: &str) -> Option<&'static [(&'static str, &'sta
         "libx264" => Some(&[
             ("preset", "ultrafast"),
             ("tune", "animation"),
-            ("profile", "main"),
             // `bf`, the option of libav: libx264 has no `bframes` option.
             ("bf", "2"),
             ("crf", "23"),
         ]),
         "libx265" => Some(&[
-            ("preset", "ultrafast"),
-            ("tune", "animation"),
-            ("profile", "main"),
-            ("crf", "23"),
             ("x265-params", "log-level=none"),
+            ("preset", "ultrafast"),
+            ("flags", "+cgop"),
+            ("tune", "animation"),
+            ("crf", "23"),
         ]),
+        // libvpx is tuned for size by default. Without a bitrate or `crf` it uses CRF 32.
+        "libvpx-vp9" => Some(&[("deadline", "realtime"), ("cpu-used", "5")]),
         _ => None,
     }
+}
+
+/// Resolve video options before opening the encoder or adjusting an x265 worker pool.
+pub(super) fn video_codec_options<'a>(
+    encoder: &str,
+    options: &EncoderOptions<'a>,
+) -> Option<&'a [(&'a str, &'a str)]> {
+    if let Some(params) = options.codec_params {
+        return Some(params);
+    }
+
+    // CRF takes precedence over the target bitrate in libx264 and libx265.
+    // Keep it last in the defaults so we can omit just that option.
+    let defaults = default_codec_options(encoder)?;
+    Some(match defaults {
+        [params @ .., ("crf", _)] if options.bitrate.is_some_and(|bps| bps > 0) => params,
+        _ => defaults,
+    })
 }
 
 unsafe fn encoder_name<'a>(codec: *const AVCodec) -> std::borrow::Cow<'a, str> {
@@ -252,6 +298,29 @@ unsafe fn log_encoder(codec: *const AVCodec, options: impl FnOnce() -> String) {
     crate::log::debug!("{message}");
 }
 
+/// `prores_ks` takes libav's `bit_rate` without using it for rate control.
+fn ignores_bitrate(encoder: &str, options: &EncoderOptions) -> bool {
+    encoder == "prores_ks"
+        && options.bitrate.is_some_and(|rate| rate > 0)
+        && !options
+            .codec_params
+            .unwrap_or_default()
+            .iter()
+            .any(|(key, _)| matches!(*key, "bits_per_mb" | "global_quality"))
+}
+
+#[test]
+fn prores_ignores_a_bitrate_without_a_macroblock_budget() {
+    let mut options = EncoderOptions {
+        bitrate: Some(9_000),
+        ..Default::default()
+    };
+    assert!(ignores_bitrate("prores_ks", &options));
+    assert!(!ignores_bitrate("libx264", &options));
+    options.codec_params = Some(&[("bits_per_mb", "1024")]);
+    assert!(!ignores_bitrate("prores_ks", &options));
+}
+
 /// The encoder named `preferred_encoder`, otherwise the default encoder of `codec_id`.
 pub(crate) unsafe fn find_encoder(
     preferred_encoder: Option<&str>,
@@ -292,11 +361,23 @@ pub(crate) unsafe fn find_encoder(
     }
 }
 
+/// `prores_ks` takes frames with alpha for every profile, but only the 4444 ones store it.
+/// `c` is open: only then it has the profile, which can be automatic.
+unsafe fn discards_alpha(c: *const AVCodecContext, codec: *const AVCodec) -> bool {
+    unsafe {
+        encoder_name(codec) == "prores_ks"
+            && (*c).profile < AV_PROFILE_PRORES_4444
+            && av_pix_fmt_desc_get((*c).pix_fmt)
+                .as_ref()
+                .is_some_and(|format| format.flags & AV_PIX_FMT_FLAG_ALPHA as u64 != 0)
+    }
+}
+
 /// Configures the context of a video encoder for `input` and opens it.
-pub(crate) unsafe fn open_video_encoder(
+pub(super) unsafe fn open_video_encoder(
     c: *mut AVCodecContext,
     codec: *const AVCodec,
-    (width, height, fps): (i32, i32, i32),
+    (width, height, fps): (i32, i32, EncoderRate),
     global_header: bool,
     encoder_options: &EncoderOptions,
     input: &EncoderInput,
@@ -309,7 +390,10 @@ pub(crate) unsafe fn open_video_encoder(
         // avcodec_open2 applies codec_params afterwards, so an explicit `threads`
         // option still overrides this default (including `threads=0` for auto).
         (*c).thread_count = thread_count;
-        (*c).time_base = AVRational { num: 1, den: fps };
+        (*c).time_base = fps.time_base();
+        if matches!(fps, EncoderRate::Explicit(_)) {
+            (*c).framerate = fps.as_av_rate();
+        }
 
         if !is_pixel_format_supported(codec, input.pixel_format) {
             return Err(RenderEncodingError::InvalidPixFmt(input.pixel_format));
@@ -364,19 +448,12 @@ pub(crate) unsafe fn open_video_encoder(
             (*c).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
         }
 
-        let codec_options = match encoder_options.codec_params {
-            Some(options) => Some(options),
-            None if !(*codec).name.is_null() => {
-                let codec_name = CStr::from_ptr((*codec).name).to_string_lossy();
-
-                default_codec_options(codec_name.as_ref())
-            }
-            _ => None,
-        };
+        let codec_options = video_codec_options(&encoder_name(codec), encoder_options);
 
         log_encoder(codec, || {
+            let AVRational { num, den } = fps.as_av_rate();
             format!(
-                "{width}x{height} at {fps} fps, {:?} ({:?}), {}, threads {thread_count}, bitrate {}, gop {}, q {}..{}, options {:?}",
+                "{width}x{height} at {num}/{den} fps, {:?} ({:?}), {}, threads {thread_count}, bitrate {}, gop {}, q {}..{}, options {:?}",
                 input.pixel_format,
                 input.color_matrix,
                 if input.hw_frames_ctx.is_some() {
@@ -395,7 +472,13 @@ pub(crate) unsafe fn open_video_encoder(
             )
         });
 
-        open_encoder(c, codec, codec_options.unwrap_or(&[]))
+        open_encoder(c, codec, codec_options.unwrap_or(&[]))?;
+        if discards_alpha(c, codec) {
+            crate::log::warn!(
+                "this prores_ks profile discards the alpha channel, use the profile 4444 or 4444xq"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -440,10 +523,10 @@ impl Stream {
         }
     }
 
-    pub(crate) unsafe fn make_video(
+    pub(super) unsafe fn make_video(
         width: i32,
         height: i32,
-        fps: i32,
+        fps: EncoderRate,
         oc: *mut AVFormatContext,
         encoder_options: &EncoderOptions,
         input: &EncoderInput,
@@ -452,12 +535,17 @@ impl Stream {
         unsafe {
             let (codec, st, mut context) = Self::prepare_stream_codec(
                 encoder_options.preferred_encoder,
-                (*(*oc).oformat).video_codec,
+                encoder_options
+                    .codec
+                    .unwrap_or((*(*oc).oformat).video_codec),
                 oc,
             )?;
             let c = context.0;
 
-            (*st).time_base = AVRational { num: 1, den: fps };
+            (*st).time_base = fps.time_base();
+            if matches!(fps, EncoderRate::Explicit(_)) {
+                (*st).avg_frame_rate = fps.as_av_rate();
+            }
             open_video_encoder(
                 c,
                 codec,
@@ -467,10 +555,26 @@ impl Stream {
                 input,
                 thread_count,
             )?;
+            // `time_base` in `codec_params` would retime the video.
+            let base = (*c).time_base;
+            if let EncoderRate::Explicit(rate) = fps
+                && FrameRate::new(base.den, base.num) != Some(rate)
+            {
+                return Err(RenderEncodingError::InvalidArgument(format!(
+                    "encoder time_base={}/{} for {rate} fps",
+                    base.num, base.den
+                )));
+            }
             ffmpeg_loggable_action!(avcodec_parameters_from_context((*st).codecpar, c));
 
             if let Some((tag, options)) = encoder_options.tag.zip((*st).codecpar.as_mut()) {
                 options.codec_tag = tag as u32;
+            }
+
+            if ignores_bitrate(&encoder_name(codec), encoder_options) {
+                crate::log::warn!(
+                    "prores_ks ignores the requested bitrate, set bits_per_mb in codec_params instead"
+                );
             }
 
             Ok(Stream {
@@ -488,7 +592,9 @@ impl Stream {
         unsafe {
             let (codec, st, mut context) = Self::prepare_stream_codec(
                 encoder_options.preferred_encoder,
-                (*(*oc).oformat).audio_codec,
+                encoder_options
+                    .codec
+                    .unwrap_or((*(*oc).oformat).audio_codec),
                 oc,
             )?;
             let c = context.0;
@@ -541,6 +647,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_requested_video_codec_replaces_the_one_of_the_container() {
+        let options = EncoderOptions {
+            codec: Some(AVCodecID::AV_CODEC_ID_FFV1),
+            ..Default::default()
+        };
+        let info = crate::VideoEncoderInfo::for_output("out.mkv".as_ref(), (64, 48, 30), &options)
+            .unwrap();
+        assert_eq!(info.name(), "ffv1");
+
+        unsafe {
+            let mut oc = std::ptr::null_mut();
+            let format = c"matroska".as_ptr();
+            avformat_alloc_output_context2(&raw mut oc, std::ptr::null(), format, std::ptr::null());
+            let input = EncoderInput::for_options(&options);
+            let mut stream =
+                Stream::make_video(64, 48, EncoderRate::Integer(30), oc, &options, &input, 1)
+                    .unwrap();
+            assert_eq!((*stream.enc).codec_id, AVCodecID::AV_CODEC_ID_FFV1);
+            stream.free();
+            avformat_free_context(oc);
+        }
+    }
+
+    #[test]
+    fn only_prores_4444_keeps_alpha() {
+        for (profile, discards) in [("hq", true), ("auto", false), ("4444", false)] {
+            let options = EncoderOptions {
+                pixel_format: AVPixelFormat::AV_PIX_FMT_YUVA444P10LE,
+                codec_params: Some(&[("profile", profile)]),
+                ..Default::default()
+            };
+            let input = EncoderInput::for_options(&options);
+            unsafe {
+                let codec = avcodec_find_encoder_by_name(c"prores_ks".as_ptr());
+                let c = PendingCodec(avcodec_alloc_context3(codec));
+                open_video_encoder(
+                    c.0,
+                    codec,
+                    (64, 64, EncoderRate::Integer(24)),
+                    false,
+                    &options,
+                    &input,
+                    1,
+                )
+                .unwrap();
+                assert_eq!(discards_alpha(c.0, codec), discards, "{profile}");
+            }
+        }
+    }
+
+    #[test]
     fn make_audio_preserves_codec_tag_after_copying_context_parameters() {
         unsafe {
             let mut oc: *mut AVFormatContext = std::ptr::null_mut();
@@ -559,6 +716,23 @@ mod tests {
             let mut stream = Stream::make_audio(oc, &options).expect("audio stream opens");
             assert_eq!((*(*stream.st).codecpar).codec_tag, 0x6134_706d);
 
+            stream.free();
+            avformat_free_context(oc);
+        }
+    }
+
+    #[test]
+    fn a_requested_audio_codec_replaces_the_one_of_the_container() {
+        let options = EncoderOptions {
+            codec: Some(AVCodecID::AV_CODEC_ID_PCM_F32LE),
+            ..Default::default()
+        };
+        unsafe {
+            let mut oc = std::ptr::null_mut();
+            let format = c"matroska".as_ptr();
+            avformat_alloc_output_context2(&raw mut oc, std::ptr::null(), format, std::ptr::null());
+            let mut stream = Stream::make_audio(oc, &options).unwrap();
+            assert_eq!((*stream.enc).codec_id, AVCodecID::AV_CODEC_ID_PCM_F32LE);
             stream.free();
             avformat_free_context(oc);
         }

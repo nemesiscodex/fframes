@@ -1,6 +1,7 @@
 //! Frame-local feedback. A draft lives only in the player until explicitly submitted.
 
 mod anchor;
+mod archive;
 mod attachment;
 mod editor;
 mod output;
@@ -16,7 +17,7 @@ use fframes::TimelineIndex;
 use fframes_skia_renderer::skia_safe::{Contains, Point, Rect};
 use serde::Serialize;
 use winit::event::MouseButton;
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::CursorIcon;
 
 use crate::motion::{Easing, Tween};
@@ -98,6 +99,9 @@ struct Comment {
     frame: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     image_path: Option<PathBuf>,
+    // Keep the new PNG open until the send finishes so we can recognize a replacement.
+    #[serde(skip)]
+    pending_image: Option<std::fs::File>,
     id: usize,
     video: String,
     scenes: Vec<Scene>,
@@ -145,6 +149,7 @@ enum Mode {
 
 pub(crate) struct Review {
     output: OutputFormat,
+    archive: Option<archive::Archive>,
     mode: Mode,
     comments: Vec<Comment>,
     cards: Vec<playback::Card>,
@@ -156,6 +161,7 @@ pub(crate) struct Review {
     panel: Rect,
     pointer: Option<Point>,
     clipboard: Option<arboard::Clipboard>,
+    copy_key: Option<PhysicalKey>,
     feedback: Option<(Feedback, Instant)>,
     reveal: Instant,
     backdrop: Tween,
@@ -167,6 +173,7 @@ impl Review {
     pub fn new(now: Instant) -> Self {
         Self {
             output: OutputFormat::Json,
+            archive: None,
             mode: Mode::Closed,
             comments: vec![],
             cards: vec![],
@@ -177,6 +184,7 @@ impl Review {
             panel: Rect::default(),
             pointer: None,
             clipboard: None,
+            copy_key: None,
             feedback: None,
             reveal: now,
             backdrop: Tween::at(0., now),
@@ -280,6 +288,7 @@ impl Review {
             anchor: pixel(self.picture, size, point),
             annotations: vec![],
             image_path: None,
+            pending_image: None,
             text: String::new(),
             visible: playback::window(timeline, frame),
         })));
@@ -362,6 +371,21 @@ impl Review {
         let Mode::Draft(note) = &mut self.mode else {
             return;
         };
+        if let Some(archive) = &self.archive
+            && let Err(error) = archive.check()
+        {
+            let _ = writeln!(
+                io::stderr(),
+                "fframes review: cannot save in {}: {error}",
+                archive.directory.to_string_lossy().escape_debug()
+            );
+            self.status(Feedback::Input(if archive.incomplete {
+                archive::STOPPED
+            } else {
+                "Not sent. Restore the folder."
+            }));
+            return;
+        }
         if !note.annotations.is_empty() {
             let (Some(tree), Some(presenter)) = (tree.filter(|_| frame == note.frame), presenter)
             else {
@@ -370,9 +394,9 @@ impl Review {
             };
             let image = presenter.review_frame(tree, (note.width, note.height));
             if let Err(error) =
-                image.and_then(|surface| note.attach(surface, &attachment::directory()))
+                image.and_then(|surface| note.attach(surface, self.archive.as_ref()))
             {
-                eprintln!("fframes review: {error}");
+                let _ = writeln!(io::stderr(), "fframes review: {error}");
                 self.status(Feedback::Input("Couldn’t save image. Try again."));
                 return;
             }
@@ -388,11 +412,35 @@ impl Review {
             self.status(Feedback::Input("Add a note or mark"));
             return;
         }
-        if let Err(error) = writeln!(out, "{}", self.output.format(note)).and_then(|()| out.flush())
-        {
-            eprintln!("fframes review: {error}");
-            if let Some(path) = note.image_path.take() {
-                let _ = std::fs::remove_file(path);
+        let mut emit = |note: &Comment| {
+            writeln!(out, "{}", self.output.format(note))?;
+            out.flush()
+        };
+        let result = match &mut self.archive {
+            Some(archive) => archive.send(note, emit),
+            None => emit(note),
+        };
+        let image = note.pending_image.take();
+        if let Err(error) = result {
+            // With 2>&1 a disconnected reader closes both streams. Diagnostics
+            // must never interrupt cleanup or prevent the draft from reopening.
+            let _ = writeln!(io::stderr(), "fframes review: {error}");
+            if matches!(&self.archive, Some(archive) if archive.incomplete) {
+                // The last row might still reference this PNG. Preserve both for recovery.
+                self.status(Feedback::Input(archive::STOPPED));
+                return;
+            }
+            if let (Some(path), Some(file)) = (note.image_path.take(), image)
+                && let Err(error) = attachment::discard(&path, file, self.archive.as_ref())
+                && error.kind() != io::ErrorKind::NotFound
+            {
+                let _ = writeln!(
+                    io::stderr(),
+                    "fframes review: cannot remove unsent image {}: {error}",
+                    path.to_string_lossy().escape_debug()
+                );
+                self.status(Feedback::Input("Check review folder"));
+                return;
             }
             self.status(Feedback::Input("Send failed"));
             return;
@@ -426,6 +474,35 @@ impl Review {
         }
     }
 
+    // Remembers the pressed key: releasing Shift or Ctrl before C must not turn
+    // a repeat into a draft copy or a typed character.
+    pub fn copy_shortcut(
+        &mut self,
+        key: Key<&str>,
+        physical: PhysicalKey,
+        mods: ModifiersState,
+    ) -> bool {
+        if self.editor.preedit.is_empty()
+            && (mods.control_key() || mods.super_key())
+            && matches!(key, Key::Character("c" | "C"))
+        {
+            self.copy_key = Some(physical);
+            return true;
+        }
+        false
+    }
+
+    /// Whether a key event only repeats a copy shortcut. A release or a new press ends it.
+    pub fn held_copy(&mut self, physical: PhysicalKey, repeat: bool) -> bool {
+        if self.copy_key != Some(physical) {
+            return false;
+        }
+        if !repeat {
+            self.copy_key = None;
+        }
+        repeat
+    }
+
     pub fn key(
         &mut self,
         key: Key<&str>,
@@ -441,16 +518,21 @@ impl Review {
         }
         if command
             && matches!(key, Key::Character("C" | "c"))
-            && (mods.shift_key() || !self.editing() || self.editor.selection().is_empty())
-            && !self.comments.is_empty()
+            && (mods.shift_key() || !self.editing())
         {
-            return Some(Action::CopyAll);
+            return (!self.comments.is_empty()).then_some(Action::CopyAll);
         }
         if let Mode::Sent(i) = self.mode {
             return match key {
                 Key::Named(NamedKey::ArrowLeft) if i > 0 => Some(Action::View(i - 1)),
                 Key::Named(NamedKey::ArrowRight) if i + 1 < self.comments.len() => {
                     Some(Action::View(i + 1))
+                }
+                Key::Named(arrow @ (NamedKey::ArrowUp | NamedKey::ArrowDown))
+                    if mods.is_empty() =>
+                {
+                    self.scroll(if arrow == NamedKey::ArrowUp { 1. } else { -1. });
+                    None
                 }
                 _ => None,
             };
@@ -576,7 +658,11 @@ impl Review {
 
     pub fn focus_lost(&mut self) -> Option<Action> {
         self.gesture = None;
-        self.dismiss_empty()
+        // Keep marks the user already finished.
+        match &self.mode {
+            Mode::Draft(note) if !note.annotations.is_empty() => None,
+            _ => self.dismiss_empty(),
+        }
     }
 
     pub fn release(&mut self, button: MouseButton) -> Option<Action> {
@@ -776,6 +862,32 @@ mod tests {
     }
 
     #[test]
+    fn copy_in_a_draft_takes_only_the_selection_until_the_key_is_released() {
+        let copy = Key::Character("c");
+        let mut review = draft();
+        review.commit("text");
+        review.key(Key::Character("a"), None, ModifiersState::SUPER);
+        let copy_all = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        assert_eq!(review.key(copy.clone(), None, copy_all), None);
+        assert!(review.clipboard.is_none());
+
+        review.send(io::sink());
+        let timeline = TimelineIndex::new(30, 900, None);
+        review.begin("Demo", (1920, 1080), 12, &timeline, Point::new(400., 240.));
+        review.commit("unsent");
+        assert_eq!(
+            review.key(copy.clone(), None, ModifiersState::CONTROL),
+            None
+        );
+
+        let c = winit::keyboard::KeyCode::KeyC.into();
+        assert!(review.copy_shortcut(copy, c, ModifiersState::CONTROL));
+        assert!(review.held_copy(c, true));
+        assert!(!review.held_copy(c, false));
+        assert!(!review.held_copy(c, true));
+    }
+
+    #[test]
     fn copy_all_matches_stdout_across_frames_and_excludes_the_draft() {
         let mut review = draft();
         let mut out = Output::default();
@@ -834,6 +946,21 @@ mod tests {
         assert_eq!(review.release(MouseButton::Left), None);
         assert_eq!(review.active().unwrap().annotations, [] as [Mark; 0]);
         assert_eq!(review.focus_lost(), None);
+    }
+
+    #[test]
+    fn focus_loss_keeps_completed_marks_and_cancels_the_current_drag() {
+        let mut review = draft();
+        review.right_press(Point::new(800., 400.), false);
+        review.move_to(Some(Point::new(750., 410.)));
+        review.release(MouseButton::Right);
+        let original = review.active().unwrap().json();
+
+        review.press(Point::new(300., 200.), true);
+        review.move_to(Some(Point::new(360., 220.)));
+        assert_eq!(review.focus_lost(), None);
+        assert_eq!(review.release(MouseButton::Left), None);
+        assert_eq!(review.active().unwrap().json(), original);
     }
 
     #[test]

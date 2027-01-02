@@ -26,7 +26,7 @@ use std::{
 
 /// Part of every key. Change it when the layout of the cached files changes, or when a
 /// decoder gives other bytes for the same file.
-const FORMAT: &str = concat!("2:", env!("CARGO_PKG_VERSION"));
+const FORMAT: &str = concat!("3:", env!("CARGO_PKG_VERSION"));
 
 const TEMPORARY_PREFIX: &str = ".tmp-";
 /// A temporary file younger than this can belong to a compiler that still runs.
@@ -139,11 +139,6 @@ impl MediaCache {
             ))
             .take_while(|(name, _)| name.starts_with(&prefix))
             .find_map(|(name, size)| Some((name[prefix.len()..].strip_suffix(suffix)?, *size)))
-    }
-
-    /// Whether an earlier invocation left this file.
-    pub fn has(&self, name: &str) -> bool {
-        self.existing.contains_key(name)
     }
 
     /// Writes a file of the entry. Another compiler process may write the same file at the

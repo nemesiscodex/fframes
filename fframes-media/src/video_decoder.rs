@@ -1,14 +1,17 @@
+mod orientation;
+
 use crate::FFramesMediaError;
 use crate::error::Result;
 use crate::gpu_frames::{GpuFrames, GpuVideoFrame};
-use crate::video_types::{FrameConvertOptions, PlaybackSpeed};
+use crate::video_types::{FrameConvertOptions, PlaybackSpeed, VideoColorInfo};
 use ffmpeg_sys_fframes::SwsFlags::{SWS_BICUBIC, SWS_BILINEAR};
 use ffmpeg_sys_fframes::*;
+use orientation::Orientation;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_void};
 use std::mem::size_of;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex};
 use usvgr::PreloadedImageData;
@@ -119,17 +122,125 @@ struct VideoStreamInfo {
     stream_index: i32,
     width: i32,
     height: i32,
+    orientation: Orientation,
     display_width: i32,
     display_height: i32,
     color_space: AVColorSpace,
+    primaries: AVColorPrimaries,
+    transfer: AVColorTransferCharacteristic,
     color_range: AVColorRange,
     time_base: AVRational,
     frame_rate: AVRational,
     duration: i64,
 }
 
+/// Color tags libav read from a file. They can be reserved codes the Rust enums do not have,
+/// like the primaries 13 to 21 in Matroska; those are unspecified here.
+unsafe fn color_tags(
+    transfer: *const AVColorTransferCharacteristic,
+    primaries: *const AVColorPrimaries,
+    matrix: *const AVColorSpace,
+    range: *const AVColorRange,
+) -> (
+    AVColorTransferCharacteristic,
+    AVColorPrimaries,
+    AVColorSpace,
+    AVColorRange,
+) {
+    unsafe fn read<T: Copy>(ptr: *const T, unknown: T, valid: impl FnOnce(u32) -> bool) -> T {
+        const { assert!(size_of::<T>() == size_of::<u32>()) };
+        if valid(unsafe { ptr.cast::<u32>().read_unaligned() }) {
+            unsafe { ptr.read() }
+        } else {
+            unknown
+        }
+    }
+    use AVColorPrimaries::*;
+    use AVColorRange::*;
+    use AVColorSpace::*;
+    use AVColorTransferCharacteristic::*;
+    unsafe {
+        (
+            read(transfer, AVCOL_TRC_UNSPECIFIED, |id| {
+                id <= AVCOL_TRC_ARIB_STD_B67 as u32
+            }),
+            read(primaries, AVCOL_PRI_UNSPECIFIED, |id| {
+                id <= AVCOL_PRI_SMPTE432 as u32 || id == AVCOL_PRI_EBU3213 as u32
+            }),
+            read(matrix, AVCOL_SPC_UNSPECIFIED, |id| id < AVCOL_SPC_NB as u32),
+            read(range, AVCOL_RANGE_UNSPECIFIED, |id| {
+                id < AVCOL_RANGE_NB as u32
+            }),
+        )
+    }
+}
+
+impl VideoStreamInfo {
+    /// The color tags of the frame, and of the stream where the frame has none.
+    unsafe fn with_frame_color(mut self, frame: *const AVFrame) -> Self {
+        let (transfer, primaries, matrix, range) = unsafe {
+            color_tags(
+                &raw const (*frame).color_trc,
+                &raw const (*frame).color_primaries,
+                &raw const (*frame).colorspace,
+                &raw const (*frame).color_range,
+            )
+        };
+        if transfer != AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED {
+            self.transfer = transfer;
+        }
+        if primaries != AVColorPrimaries::AVCOL_PRI_UNSPECIFIED {
+            self.primaries = primaries;
+        }
+        if matrix != AVColorSpace::AVCOL_SPC_UNSPECIFIED {
+            self.color_space = matrix;
+        }
+        if range != AVColorRange::AVCOL_RANGE_UNSPECIFIED {
+            self.color_range = range;
+        }
+        self
+    }
+
+    fn color_info(self) -> VideoColorInfo {
+        unsafe fn tag(ptr: *const libc::c_char) -> Option<&'static str> {
+            if ptr.is_null() {
+                return None;
+            }
+            let name = unsafe { CStr::from_ptr(ptr) }.to_str().ok()?;
+            (name != "unknown").then_some(name)
+        }
+        unsafe {
+            VideoColorInfo {
+                transfer: tag(av_color_transfer_name(self.transfer)),
+                primaries: tag(av_color_primaries_name(self.primaries)),
+                matrix: tag(av_color_space_name(self.color_space)),
+                range: tag(av_color_range_name(self.color_range)),
+            }
+        }
+    }
+
+    fn color_warning(self) -> Option<(&'static str, &'static str)> {
+        use AVColorPrimaries::*;
+        use AVColorTransferCharacteristic::*;
+        const HDR: &str =
+            "fframes does not tone-map HDR. Use a tone-mapped SDR copy to avoid washed-out colors.";
+        const WIDE: &str = "fframes does not convert color primaries. Convert the source to BT.709 before import for accurate colors.";
+        match self.transfer {
+            AVCOL_TRC_SMPTE2084 => Some(("PQ HDR", HDR)),
+            AVCOL_TRC_ARIB_STD_B67 => Some(("HLG HDR", HDR)),
+            _ => match self.primaries {
+                AVCOL_PRI_BT2020 => Some(("BT.2020 primaries", WIDE)),
+                AVCOL_PRI_SMPTE431 => Some(("DCI-P3 primaries", WIDE)),
+                AVCOL_PRI_SMPTE432 => Some(("P3-D65 primaries", WIDE)),
+                _ => None,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct SwsScaler {
+    // Conversion writes rows in storage order. Only the final image uses display axes.
     width: i32,
     height: i32,
     sws_ctx: *mut SwsContext,
@@ -140,6 +251,8 @@ struct SwsScaler {
     frame_data_len: usize,
     video_stream_info: VideoStreamInfo,
     linesize: [i32; 4],
+    /// Only allocated for a quarter turn or a reflected quarter turn.
+    transpose_buffer: Vec<u8>,
 }
 
 // The scaler exclusively owns its SwsContext. All conversions use it under one mutex.
@@ -162,6 +275,8 @@ const MAX_PIXEL_STRETCH: i64 = 4;
 /// per row, so it can write up to 60 bytes past the last row. Frames allocated by `FFmpeg`
 /// have padding there.
 const SWS_DST_PADDING: usize = 64;
+
+mod yuv422;
 
 impl SwsScaler {
     unsafe fn init_sws_context(
@@ -198,6 +313,18 @@ impl SwsScaler {
             );
             if ctx.is_null() {
                 return Err(FFramesMediaError::LibAVAllocationError("scaling context"));
+            }
+
+            // swscale scales RGB and converts its bit depth through YUV. Its defaults use
+            // the same matrix both ways, changing only one of them would tint the colors.
+            // Bayer mosaics have the RGB flag too.
+            let source_flags = av_pix_fmt_desc_get(source_pix_fmt)
+                .as_ref()
+                .map_or(0, |desc| desc.flags);
+            if source_flags & AV_PIX_FMT_FLAG_RGB as u64 != 0
+                && source_flags & AV_PIX_FMT_FLAG_BAYER as u64 == 0
+            {
+                return Ok(ctx);
             }
 
             // sws_getContext defaults to BT.601, even for tagged BT.709 input.
@@ -269,15 +396,15 @@ impl SwsScaler {
     }
 
     fn new(video_stream_info: VideoStreamInfo) -> Self {
-        let (width, height) = (
+        let (width, height) = video_stream_info.orientation.dimensions(
             video_stream_info.display_width,
             video_stream_info.display_height,
         );
         let frame_data_len = width as usize * height as usize * PIX_FMT_SIZE;
 
-        let linesize: [i32; 4] = Self::calculate_linesize(width);
         SwsScaler {
-            linesize,
+            linesize: [0; 4],
+            transpose_buffer: Vec::new(),
             frame_data_len,
             height,
             width,
@@ -288,6 +415,12 @@ impl SwsScaler {
             source_color: None,
             video_stream_info,
         }
+    }
+
+    fn display_size(&self) -> (i32, i32) {
+        self.video_stream_info
+            .orientation
+            .dimensions(self.width, self.height)
     }
 
     unsafe fn reinit_sws_context(
@@ -302,13 +435,19 @@ impl SwsScaler {
         let new_height = options.map_or(self.video_stream_info.display_height, |o| {
             o.resize.height as i32
         });
+        // The caller requests display dimensions. Scale in the stored orientation
+        // so even a rotated thumbnail only needs a thumbnail-sized conversion.
+        let (scale_width, scale_height) = self
+            .video_stream_info
+            .orientation
+            .dimensions(new_width, new_height);
 
         let ctx = Self::init_sws_context(
             &self.video_stream_info,
             pix_fmt,
             source_color,
-            new_width,
-            new_height,
+            scale_width,
+            scale_height,
         )?;
         sws_freeContext(self.sws_ctx);
         self.sws_ctx = ctx;
@@ -317,12 +456,12 @@ impl SwsScaler {
         self.source_has_alpha =
             !desc.is_null() && unsafe { (*desc).flags } & AV_PIX_FMT_FLAG_ALPHA as u64 != 0;
         self.source_color = Some(source_color);
-        self.width = new_width;
-        self.height = new_height;
+        self.width = scale_width;
+        self.height = scale_height;
         self.options = options;
 
         self.frame_data_len = new_width as usize * new_height as usize * PIX_FMT_SIZE;
-        self.linesize = Self::calculate_linesize(new_width);
+        self.linesize = Self::calculate_linesize(scale_width);
         Ok(())
     }
 
@@ -332,18 +471,19 @@ impl SwsScaler {
         source_frame: *mut AVFrame,
         rgba_dst: &mut Vec<u8>,
     ) -> Result<()> {
+        // A recording can change its resolution. Every frame is scaled to the display size
+        // of the stream.
+        let (width, height) = ((*source_frame).width, (*source_frame).height);
+        if (width, height) != (self.video_stream_info.width, self.video_stream_info.height) {
+            *self = Self::new(VideoStreamInfo {
+                width,
+                height,
+                ..self.video_stream_info
+            });
+        }
         let source_pix_fmt: AVPixelFormat = std::mem::transmute((*source_frame).format);
-        // Decoded frame metadata takes precedence over the stream defaults and
-        // survives hardware transfers through av_frame_copy_props.
-        let color_space = match (*source_frame).colorspace {
-            AVColorSpace::AVCOL_SPC_UNSPECIFIED => self.video_stream_info.color_space,
-            color_space => color_space,
-        };
-        let color_range = match (*source_frame).color_range {
-            AVColorRange::AVCOL_RANGE_UNSPECIFIED => self.video_stream_info.color_range,
-            color_range => color_range,
-        };
-        let source_color = (color_space, color_range);
+        let info = self.video_stream_info.with_frame_color(source_frame);
+        let source_color = (info.color_space, info.color_range);
         if self.sws_ctx.is_null()
             || self.options != options
             || self.source_format != Some(source_pix_fmt)
@@ -352,9 +492,32 @@ impl SwsScaler {
             self.reinit_sws_context(source_pix_fmt, source_color, options)?;
         }
 
+        let orientation = self.video_stream_info.orientation;
+        if orientation.transpose {
+            let mut scratch = std::mem::take(&mut self.transpose_buffer);
+            let result = self.scale(source_frame, &mut scratch);
+            self.transpose_buffer = scratch;
+            result?;
+        } else {
+            self.scale(source_frame, rgba_dst)?;
+        }
+        orientation.apply(
+            rgba_dst,
+            self.display_size().0 as usize,
+            &self.transpose_buffer,
+        );
+        Ok(())
+    }
+
+    // Every conversion path produces the same row layout before orientation.
+    unsafe fn scale(&mut self, source_frame: *mut AVFrame, rgba_dst: &mut Vec<u8>) -> Result<()> {
         // Reserve the SIMD tail without zeroing a full frame before swscale fills it.
         let capacity = self.frame_data_len + SWS_DST_PADDING;
         rgba_dst.reserve(capacity.saturating_sub(rgba_dst.len()));
+
+        if self.convert_bt709_422(source_frame, rgba_dst)? {
+            return Ok(());
+        }
 
         // sws_scale reads four plane pointers even for packed RGBA.
         let mut planes = [ptr::null_mut(); 4];
@@ -406,6 +569,18 @@ pub enum DecodeMode {
     },
 }
 
+/// The decoder that reads the alpha of a transparent VP8 or VP9 `WebM`. The decoders of
+/// `FFmpeg` itself and hardware decoders skip it.
+unsafe fn webm_alpha_decoder(stream: *const AVStream) -> Option<&'static CStr> {
+    let name = match unsafe { (*(*stream).codecpar).codec_id } {
+        AVCodecID::AV_CODEC_ID_VP8 => c"libvpx",
+        AVCodecID::AV_CODEC_ID_VP9 => c"libvpx-vp9",
+        _ => return None,
+    };
+    let tag = unsafe { av_dict_get((*stream).metadata, c"alpha_mode".as_ptr(), ptr::null(), 0) };
+    (!tag.is_null() && unsafe { CStr::from_ptr((*tag).value) } == c"1").then_some(name)
+}
+
 #[derive(Debug)]
 pub struct FFmpegDecoder {
     pub current_loop: i64,
@@ -417,6 +592,8 @@ pub struct FFmpegDecoder {
     frame_buf: Arc<FFmpegFrameBuf>,
     fmt_ctx: *mut AVFormatContext,
     video_stream_info: VideoStreamInfo,
+    /// The path until the decoder warned about colors it does not convert.
+    pending_color_warning: Option<PathBuf>,
     codec_ctx: *mut AVCodecContext,
     pkt: *mut AVPacket,
     /// Offsets are counted in this time base: `speed / target_fps` seconds per offset.
@@ -428,17 +605,50 @@ pub struct FFmpegDecoder {
     draining: bool,
     /// The target frame holds a frame decoded since the last seek.
     has_decoded_frame: bool,
+    /// No packet of the stream was read since the last seek.
+    awaiting_seek_packet: bool,
     /// Frames received since the last seek, oldest first, at most `recent_capacity`.
     /// Workers that request frames out of order take one of these instead of seeking back.
     recent: VecDeque<*mut AVFrame>,
     recent_capacity: usize,
+    /// Only set for software exports of a reversed clip.
+    reverse_bytes: Option<usize>,
+    /// The PTS immediately before the oldest retained reverse frame.
+    preceding_pts: Option<i64>,
     seeks: u64,
-    /// Whether the stream's frames can be kept on the GPU, known after the first frame.
-    gpu_stream_ok: Option<bool>,
 }
 
 /// Frames the preview keeps for out-of-order requests, see `FFmpegDecoder::recent`.
 const RECENT_FRAMES: usize = 8;
+const REVERSE_FRAMES: usize = 32;
+
+/// Count the plane buffers (including stride and padding) and side data.
+/// A surface or an unfamiliar layout is not eligible for reverse history.
+unsafe fn frame_bytes(frame: *const AVFrame) -> Option<usize> {
+    unsafe {
+        // Read only the fields we need. Like color_tags, allow raw frames
+        // with color codes that have no corresponding Rust enum variants.
+        if !(*frame).hw_frames_ctx.is_null()
+            || !(*frame).opaque_ref.is_null()
+            || (*frame).nb_extended_buf != 0
+            || (*frame).buf[0].is_null()
+        {
+            return None;
+        }
+        let mut bytes = 0usize;
+        for buffer in (*frame).buf {
+            if !buffer.is_null() {
+                bytes = bytes.checked_add((*buffer).size)?;
+            }
+        }
+        for i in 0..(*frame).nb_side_data {
+            let side = *(*frame).side_data.add(i as usize);
+            let size = (*side).buf.as_ref().map_or((*side).size, |buf| buf.size);
+            bytes = bytes.checked_add(size)?;
+        }
+        (bytes > 0).then_some(bytes)
+    }
+}
 
 unsafe impl Send for FFmpegDecoder {}
 unsafe impl Sync for FFmpegDecoder {}
@@ -503,11 +713,20 @@ impl Drop for FFmpegFrameBuf {
 }
 
 pub(crate) fn premultiply_alpha(pixels: &mut [u8]) {
+    // Two independent 16-bit lanes. LLVM vectorizes the packed arithmetic
+    // across pixels. For x = channel * alpha, (x + 127) / 255 equals
+    // (t + (t >> 8)) >> 8 with t = x + 128. Neither lane can overflow.
+    const LANES: u32 = 0x00ff_00ff;
     for pixel in pixels.as_chunks_mut::<4>().0 {
-        let alpha = u16::from(pixel[3]);
-        for channel in &mut pixel[..3] {
-            *channel = ((u16::from(*channel) * alpha + 127) / 255) as u8;
-        }
+        let rgba = u32::from_le_bytes(*pixel);
+        let alpha = rgba >> 24;
+        let scale = |channels: u32| {
+            let t = channels * alpha + 0x0080_0080;
+            ((t + ((t >> 8) & LANES)) >> 8) & LANES
+        };
+        let rb = scale(rgba & LANES);
+        let green = scale((rgba >> 8) & 255);
+        *pixel = (rb | (green << 8) | (alpha << 24)).to_le_bytes();
     }
 }
 
@@ -552,12 +771,17 @@ impl FFmpegFrameBuf {
         self.video_stream_info.display_height as u32
     }
 
+    /// The color tags of a [retained frame](FFmpegDecoder::retained_frame), or of the stream.
+    pub fn get_source_color(&self) -> VideoColorInfo {
+        self.video_stream_info.color_info()
+    }
+
     pub fn get_width(&self) -> u32 {
-        self.converted.lock().unwrap().scaler.width as u32
+        self.converted.lock().unwrap().scaler.display_size().0 as u32
     }
 
     pub fn get_height(&self) -> u32 {
-        self.converted.lock().unwrap().scaler.height as u32
+        self.converted.lock().unwrap().scaler.display_size().1 as u32
     }
 
     /// Converts the current frame to an immutable, premultiplied RGBA image.
@@ -584,12 +808,29 @@ impl FFmpegFrameBuf {
         let source = downloaded.as_ref().map_or(self.latest_av_frame, |f| f.0);
         unsafe { scaler.convert(options, source, &mut pixels)? };
         if scaler.source_has_alpha {
-            premultiply_alpha(&mut pixels);
+            // FFmpeg 9.1 and later read it from the graphics mode of QuickTime files.
+            #[cfg(not(fframes_docsrs))]
+            let premultiplied =
+                unsafe { (*source).alpha_mode == AVAlphaMode::AVALPHA_MODE_PREMULTIPLIED };
+            // The FFmpeg headers of docs.rs are older than `alpha_mode`.
+            #[cfg(fframes_docsrs)]
+            let premultiplied = false;
+            if premultiplied {
+                // Scaling can leave a color above its alpha, which the renderer does not allow.
+                for [r, g, b, a] in pixels.as_chunks_mut::<4>().0 {
+                    *r = (*r).min(*a);
+                    *g = (*g).min(*a);
+                    *b = (*b).min(*a);
+                }
+            } else {
+                premultiply_alpha(&mut pixels);
+            }
         }
+        let (width, height) = scaler.display_size();
         let image = Arc::new(PreloadedImageData {
             id: encode_video_resource(&self.resource_name, pts),
-            width: scaler.width as u32,
-            height: scaler.height as u32,
+            width: width as u32,
+            height: height as u32,
             data: Cow::Owned(pixels),
         });
         converted.images.push_back(ScaledFrameImage {
@@ -621,22 +862,11 @@ impl FFmpegFrameBuf {
             }
             frame
         };
-        let colors = unsafe {
-            (
-                source_matrix(
-                    match (*frame).colorspace {
-                        AVColorSpace::AVCOL_SPC_UNSPECIFIED => info.color_space,
-                        color_space => color_space,
-                    },
-                    info.width,
-                    info.height,
-                ),
-                match (*frame).color_range {
-                    AVColorRange::AVCOL_RANGE_UNSPECIFIED => info.color_range,
-                    color_range => color_range,
-                },
-            )
-        };
+        let info = unsafe { info.with_frame_color(frame) };
+        let colors = (
+            source_matrix(info.color_space, info.width, info.height),
+            info.color_range,
+        );
         let display = options.map_or(
             (info.display_width as u32, info.display_height as u32),
             |options| (options.resize.width, options.resize.height),
@@ -687,10 +917,40 @@ impl FFmpegFrameBuf {
         }
     }
 
-    /// Returns the fps value of the stream
-    /// Remember that the fps value is always a guess based on the stream timestamps
+    /// The average frames per second of the stream, 0 if it is unknown. The frames of a
+    /// variable-rate stream are not evenly spaced, see [`Self::timestamp_seconds`].
     pub fn get_stream_fps(&self) -> f32 {
         self.video_stream_info.frame_rate.num as f32 / self.video_stream_info.frame_rate.den as f32
+    }
+}
+
+/// The video stream to show, or a negative libav error. `av_find_best_stream` can pick the
+/// chapter thumbnails of a `QuickTime` file: like cover art, libav marks them as attached
+/// pictures, but they can be the default track. Another video wins over them.
+///
+/// # Safety
+/// `ctx` must be an open input after `avformat_find_stream_info`.
+pub(crate) unsafe fn best_video_stream(ctx: *mut AVFormatContext) -> i32 {
+    unsafe {
+        let video = AVMediaType::AVMEDIA_TYPE_VIDEO;
+        let best = av_find_best_stream(ctx, video, -1, -1, ptr::null_mut(), 0);
+        if best < 0 {
+            return best;
+        }
+        let streams = std::slice::from_raw_parts((*ctx).streams, (*ctx).nb_streams as usize);
+        if (*streams[best as usize]).disposition & AV_DISPOSITION_ATTACHED_PIC == 0 {
+            return best;
+        }
+        streams
+            .iter()
+            .map(|&stream| &*stream)
+            .filter(|stream| {
+                stream.disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+                    && (*stream.codecpar).codec_type == video
+                    && !avcodec_find_decoder((*stream.codecpar).codec_id).is_null()
+            })
+            .min_by_key(|stream| stream.disposition & AV_DISPOSITION_DEFAULT == 0)
+            .map_or(best, |stream| stream.index)
     }
 }
 
@@ -714,7 +974,7 @@ impl FFmpegDecoder {
         Ok(Arc::new(FFmpegFrameBuf {
             latest_av_frame,
             resource_name: Arc::clone(&frame.resource_name),
-            video_stream_info: self.video_stream_info,
+            video_stream_info: unsafe { self.video_stream_info.with_frame_color(latest_av_frame) },
             converted: Arc::clone(&frame.converted),
             gpu_frames: frame.gpu_frames.as_ref().filter(|_| on_gpu).cloned(),
         }))
@@ -768,20 +1028,10 @@ impl FFmpegDecoder {
         unsafe { Self::new_with_mode(path, target_fps, buffer_size, DecodeMode::Configured) }
     }
 
-    /// Opens a decoder using the requested hardware policy.
-    /// # Safety
-    /// Has the same libav initialization requirements as [`Self::new`].
-    pub unsafe fn new_with_mode(
-        path: &Path,
-        target_fps: usize,
-        buffer_size: usize,
-        mode: DecodeMode,
-    ) -> Result<Self> {
+    // The caller owns the returned context and must close it with avformat_close_input.
+    unsafe fn open_video_input(path: &Path) -> Result<(*mut AVFormatContext, i32)> {
         crate::libav_log::install();
         unsafe {
-            let filename = path
-                .file_name()
-                .ok_or_else(|| FFramesMediaError::MediaDirectoryProvided)?;
             // libavformat expects UTF-8 paths on every platform (it converts them to
             // wide strings itself on Windows), so raw OS bytes are not portable here.
             let full_path_cstr = CString::new(path.to_string_lossy().as_ref())?;
@@ -798,7 +1048,7 @@ impl FFmpegDecoder {
                 if !fmt_ctx.is_null() {
                     avformat_close_input(&raw mut fmt_ctx);
                 }
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
                     ret,
                     "Could not open input file".to_string(),
                 )));
@@ -807,14 +1057,60 @@ impl FFmpegDecoder {
             let ret = avformat_find_stream_info(fmt_ctx, ptr::null_mut());
             if ret < 0 {
                 avformat_close_input(&raw mut fmt_ctx);
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
                     ret,
                     "Could not find stream information".to_string(),
                 )));
             }
 
+            let ret = best_video_stream(fmt_ctx);
+            if ret < 0 {
+                avformat_close_input(&raw mut fmt_ctx);
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
+                    ret,
+                    "Could not find video stream info".to_string(),
+                )));
+            }
+            Ok((fmt_ctx, ret))
+        }
+    }
+
+    /// Read the video track's duration in seconds without creating a decoder.
+    /// Returns an error if the file has no video stream or its duration is unknown.
+    pub fn probe_duration(path: &Path) -> Result<f64> {
+        // SAFETY: open_video_input returns a live input and a valid video stream
+        // index. Copy the duration before closing the input and its streams.
+        unsafe {
+            let (mut fmt_ctx, index) = Self::open_video_input(path)?;
+            let stream = *(*fmt_ctx).streams.add(index as usize);
+            let seconds = stream_duration(fmt_ctx, stream) as f64 * av_q2d((*stream).time_base);
+            avformat_close_input(&raw mut fmt_ctx);
+            if !seconds.is_finite() || seconds <= 0.0 {
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
+                    AVERROR_INVALIDDATA,
+                    format!("Unknown video duration for {}", path.display()),
+                )));
+            }
+            Ok(seconds)
+        }
+    }
+
+    /// Opens a decoder using the requested hardware policy.
+    /// # Safety
+    /// Has the same libav initialization requirements as [`Self::new`].
+    pub unsafe fn new_with_mode(
+        path: &Path,
+        target_fps: usize,
+        buffer_size: usize,
+        mode: DecodeMode,
+    ) -> Result<Self> {
+        unsafe {
+            let filename = path
+                .file_name()
+                .ok_or_else(|| FFramesMediaError::MediaDirectoryProvided)?;
+            let (mut fmt_ctx, video_stream_idx) = Self::open_video_input(path)?;
             let (mut codec_ctx, video_stream_info, gpu_frames) =
-                Self::open_codec_context(fmt_ctx, mode)
+                Self::open_codec_context(fmt_ctx, video_stream_idx, mode)
                     .inspect_err(|_| avformat_close_input(&raw mut fmt_ctx))?;
             let frame_buf = FFmpegFrameBuf::new(
                 filename.to_string_lossy().into_owned(),
@@ -841,14 +1137,16 @@ impl FFmpegDecoder {
                 recv_frame: ptr::null_mut(),
                 frame_buf: Arc::new(frame_buf),
                 video_stream_info,
+                pending_color_warning: Some(path.to_owned()),
                 custom_time_base,
                 target_fps: target_fps as i32,
                 current_loop: 0,
                 last_pts: None,
                 draining: false,
                 has_decoded_frame: false,
+                awaiting_seek_packet: false,
                 recent: VecDeque::new(),
-                // Export workers own their decoders and read in order.
+                // Export decoders start without history. Reversed clips opt in.
                 recent_capacity: if matches!(
                     mode,
                     DecodeMode::Configured | DecodeMode::GpuFrames { .. }
@@ -857,8 +1155,9 @@ impl FFmpegDecoder {
                 } else {
                     RECENT_FRAMES
                 },
+                reverse_bytes: None,
+                preceding_pts: None,
                 seeks: 0,
-                gpu_stream_ok: None,
             };
 
             decoder.pkt = av_packet_alloc();
@@ -881,33 +1180,28 @@ impl FFmpegDecoder {
 
     unsafe fn open_codec_context(
         fmt_ctx: *mut AVFormatContext,
-        mode: DecodeMode,
+        video_stream_idx: i32,
+        mut mode: DecodeMode,
     ) -> Result<(*mut AVCodecContext, VideoStreamInfo, Option<GpuFrames>)> {
         unsafe {
-            let ret = av_find_best_stream(
-                fmt_ctx,
-                AVMediaType::AVMEDIA_TYPE_VIDEO,
-                -1,
-                -1,
-                ptr::null_mut(),
-                0,
-            );
-            if ret < 0 {
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
-                    ret,
-                    "Could not find video stream info".to_string(),
-                )));
-            }
-            let video_stream_idx = ret;
-
             let stream = *(*fmt_ctx).streams.offset(video_stream_idx as isize);
-            let dec = avcodec_find_decoder((*(*stream).codecpar).codec_id);
+            let mut dec = avcodec_find_decoder((*(*stream).codecpar).codec_id);
+            if let Some(name) = webm_alpha_decoder(stream) {
+                let libvpx = avcodec_find_decoder_by_name(name.as_ptr());
+                if libvpx.is_null() {
+                    let file = CStr::from_ptr((*fmt_ctx).url).to_string_lossy();
+                    crate::log::warn!(
+                        "{file} is shown without its transparency: this FFmpeg has no libvpx \
+                         (feature `vpx`)"
+                    );
+                } else {
+                    dec = libvpx;
+                    mode = DecodeMode::Software;
+                }
+            }
 
             if dec.is_null() {
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
-                    AVERROR_DECODER_NOT_FOUND,
-                    "Could not find decoder".to_string(),
-                )));
+                return Err(missing_video_decoder(fmt_ctx, stream));
             }
 
             let mut video_dec_ctx = avcodec_alloc_context3(dec);
@@ -918,7 +1212,7 @@ impl FFmpegDecoder {
             let ret = avcodec_parameters_to_context(video_dec_ctx, (*stream).codecpar);
             if ret < 0 {
                 avcodec_free_context(&raw mut video_dec_ctx);
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
                     ret,
                     "Failed to copy video codec parameters to decoder context".to_string(),
                 )));
@@ -930,9 +1224,10 @@ impl FFmpegDecoder {
                 (*stream).sample_aspect_ratio,
                 (*video_dec_ctx).sample_aspect_ratio,
             );
+            let orientation = Orientation::from_stream((*stream).codecpar);
             let mut gpu_frames = if let DecodeMode::GpuFrames { max_frames } = mode
                 && cfg!(feature = "vulkan")
-                && gpu_frame_candidate((*video_dec_ctx).pix_fmt, aspect)
+                && gpu_frame_candidate((*video_dec_ctx).pix_fmt, aspect, orientation)
             {
                 GpuFrames::reserve_nv12((*video_dec_ctx).width, (*video_dec_ctx).height, max_frames)
             } else {
@@ -955,25 +1250,31 @@ impl FFmpegDecoder {
             let ret = avcodec_open2(video_dec_ctx, dec, ptr::null_mut());
             if ret < 0 {
                 avcodec_free_context(&raw mut video_dec_ctx);
-                return Err(FFramesMediaError::LibAVAudioDecodingError((
+                return Err(FFramesMediaError::LibAVVideoDecodingError((
                     ret,
                     "Failed to open video codec".to_string(),
                 )));
             }
 
             let (width, height) = ((*video_dec_ctx).width, (*video_dec_ctx).height);
+            let (transfer, primaries, color_space, color_range) = color_tags(
+                &raw const (*video_dec_ctx).color_trc,
+                &raw const (*video_dec_ctx).color_primaries,
+                &raw const (*video_dec_ctx).colorspace,
+                &raw const (*video_dec_ctx).color_range,
+            );
             let (display_width, display_height) = match sample_aspect_ratio(
                 (*stream).sample_aspect_ratio,
                 (*video_dec_ctx).sample_aspect_ratio,
             ) {
                 Some(AVRational { num, den }) => {
                     let ratio = f64::from(num) / f64::from(den);
-                    (
+                    orientation.dimensions(
                         (f64::from(width) * ratio.max(1.0)).round() as i32,
                         (f64::from(height) / ratio.min(1.0)).round() as i32,
                     )
                 }
-                None => (width, height),
+                None => orientation.dimensions(width, height),
             };
             Ok((
                 video_dec_ctx,
@@ -982,13 +1283,20 @@ impl FFmpegDecoder {
                     stream_index: video_stream_idx,
                     width,
                     height,
+                    orientation,
                     display_width,
                     display_height,
-                    color_space: (*video_dec_ctx).colorspace,
-                    color_range: (*video_dec_ctx).color_range,
+                    color_space,
+                    primaries,
+                    transfer,
+                    color_range,
                     time_base: (*stream).time_base,
                     duration: stream_duration(fmt_ctx, stream),
-                    frame_rate: (*stream).r_frame_rate,
+                    // The base rate of a variable-rate stream can be far above its average.
+                    frame_rate: [(*stream).avg_frame_rate, (*stream).r_frame_rate]
+                        .into_iter()
+                        .find(|rate| rate.num > 0 && rate.den > 0)
+                        .unwrap_or(AVRational { num: 0, den: 1 }),
                 },
                 gpu_frames,
             ))
@@ -1023,12 +1331,33 @@ impl FFmpegDecoder {
             self.last_pts = Some(timestamp);
             self.draining = false;
             self.has_decoded_frame = false;
+            self.awaiting_seek_packet = true;
             self.seeks += 1;
             self.forget_recent();
+            if self.reverse_bytes.is_some() {
+                self.recent_capacity = REVERSE_FRAMES;
+            }
             av_packet_unref(self.pkt);
 
             Ok(())
         }
+    }
+
+    /// Where to seek instead when the packet a seek landed on is a keyframe shown after
+    /// the target. MOV indexes packets by decode time, and the B-frames of an open GOP
+    /// that are shown before its keyframe need references from the previous GOP.
+    unsafe fn open_gop_preroll(&self, target_pts: i64) -> Option<i64> {
+        let packet = unsafe { &*self.pkt };
+        let open_gop = packet.pts > target_pts
+            && packet.dts != AV_NOPTS_VALUE
+            && packet.dts <= target_pts
+            && packet.flags & (AV_PKT_FLAG_KEY | AV_PKT_FLAG_DISCARD) == AV_PKT_FLAG_KEY
+            && matches!(
+                unsafe { (*self.codec_ctx).codec_id },
+                AVCodecID::AV_CODEC_ID_H264 | AVCodecID::AV_CODEC_ID_HEVC
+            )
+            && unsafe { (*self.fmt_ctx).iformat == av_find_input_format(c"mov".as_ptr()) };
+        open_gop.then(|| (packet.dts - 1).max(0))
     }
 
     /// How many times the decoder repositioned the stream.
@@ -1036,36 +1365,89 @@ impl FFmpegDecoder {
         self.seeks
     }
 
+    /// Only software export decoders may hold extra frame references.
+    #[doc(hidden)]
+    pub fn supports_reverse_history(&self) -> bool {
+        self.video_stream_info.hw_pix_fmt.is_none()
+            && (self.recent_capacity == 0 || self.reverse_bytes.is_some())
+    }
+
+    /// Enable a bounded history for the lifetime of a reversed clip's decoder.
+    #[doc(hidden)]
+    pub fn enable_reverse_history(&mut self, bytes: usize) {
+        if bytes > 0 && self.reverse_bytes.is_none() && self.supports_reverse_history() {
+            self.reverse_bytes = Some(bytes);
+            // A budget can become available halfway through a run. We
+            // didn't check the earlier timestamps, so wait for a seek.
+            if !self.has_decoded_frame {
+                self.recent_capacity = REVERSE_FRAMES;
+            }
+        }
+    }
+
     /// Keeps a reference to the frame that was just received.
     unsafe fn remember(&mut self, frame: *mut AVFrame) {
         if self.recent_capacity == 0 {
             return;
         }
+        if let Some(budget) = self.reverse_bytes {
+            let pts = unsafe { (*frame).pts };
+            let Some(bytes) = (unsafe { frame_bytes(frame) }) else {
+                self.forget_recent();
+                return;
+            };
+            // Size this run for its largest picture, including changes midstream.
+            let limit = budget / bytes;
+            if limit < 2
+                || pts == AV_NOPTS_VALUE
+                || self
+                    .recent
+                    .back()
+                    .is_some_and(|&last| unsafe { (*last).pts } >= pts)
+            {
+                self.forget_recent();
+                return;
+            }
+            self.recent_capacity = self.recent_capacity.min(limit);
+        }
+        while self.recent.len() >= self.recent_capacity {
+            let mut oldest = self.recent.pop_front().unwrap();
+            if self.reverse_bytes.is_some() {
+                self.preceding_pts = Some(unsafe { (*oldest).pts });
+            }
+            unsafe { av_frame_free(&raw mut oldest) };
+        }
         let clone = unsafe { av_frame_clone(frame) };
         if clone.is_null() {
+            // The following frames would no longer be consecutive.
+            self.forget_recent();
             return;
-        }
-        if self.recent.len() == self.recent_capacity
-            && let Some(mut oldest) = self.recent.pop_front()
-        {
-            unsafe { av_frame_free(&raw mut oldest) };
         }
         self.recent.push_back(clone);
     }
 
     fn forget_recent(&mut self) {
+        self.preceding_pts = None;
         for mut frame in self.recent.drain(..) {
             unsafe { av_frame_free(&raw mut frame) };
+        }
+        if self.reverse_bytes.is_some() {
+            // A new suffix after a gap or a backwards PTS could overlap an
+            // earlier frame. Only a fresh seek starts a trustworthy run.
+            self.recent_capacity = 0;
         }
     }
 
     /// The frame the stream shows at `target_pts`, if the recent frames cover it. They
     /// are consecutive, so the first one at or after the target is the right one.
     fn recent_frame(&self, target_pts: i64) -> Option<*mut AVFrame> {
-        let covered = self
-            .recent
-            .front()
-            .is_some_and(|&oldest| unsafe { (*oldest).pts } <= target_pts);
+        // A fractional trim can fall between the last evicted PTS and
+        // the oldest retained one. Only the latter is still available.
+        let covered = self.preceding_pts.is_some_and(|pts| pts < target_pts)
+            || self
+                .recent
+                .front()
+                .is_some_and(|&oldest| unsafe { (*oldest).pts } <= target_pts);
         if !covered {
             return None;
         }
@@ -1073,6 +1455,21 @@ impl FFmpegDecoder {
             .iter()
             .copied()
             .find(|&frame| unsafe { (*frame).pts } >= target_pts)
+    }
+
+    /// Shows a frame of `recent`. The position in the stream stays.
+    unsafe fn show_recent(&mut self, frame: *mut AVFrame) -> Result<()> {
+        unsafe {
+            av_frame_unref(self.frame_buf.latest_av_frame);
+            let ret = av_frame_ref(self.frame_buf.latest_av_frame, frame);
+            if ret < 0 {
+                return Err(FFramesMediaError::LibAVAudioDecodingError((
+                    ret,
+                    "Error reusing a decoded frame".to_string(),
+                )));
+            }
+            Ok(())
+        }
     }
 
     /// Decodes the frame at the offset of the video played in a loop. The position in
@@ -1109,7 +1506,7 @@ impl FFmpegDecoder {
     /// Whether `frame` (a frame of the hardware pool) stays on the GPU: the decoder keeps
     /// frames there ([`DecodeMode::GpuFrames`]), has room for one more, and the frame is
     /// one a rendering backend can draw from the GPU, see [`gpu_frame_is_drawable`].
-    unsafe fn keeps_on_gpu(&mut self, frame: *mut AVFrame) -> bool {
+    unsafe fn keeps_on_gpu(&self, frame: *mut AVFrame) -> bool {
         let Some(gpu_frames) = &self.frame_buf.gpu_frames else {
             return false;
         };
@@ -1117,13 +1514,13 @@ impl FFmpegDecoder {
             return false;
         }
         unsafe {
-            let info = self.video_stream_info;
-            // what the stream says does not change from frame to frame
-            let stream_ok = *self.gpu_stream_ok.get_or_insert_with(|| {
-                (info.display_width, info.display_height) == (info.width, info.height)
-                    && gpu_stream_is_drawable(frame)
-            });
-            stream_ok && gpu_frame_is_drawable(frame)
+            let info = &self.video_stream_info;
+            let size = ((*frame).width, (*frame).height);
+            // Checked for every frame: a change of resolution also replaces the pool.
+            size == (info.width, info.height)
+                && size == (info.display_width, info.display_height)
+                && gpu_pool_is_drawable(frame)
+                && gpu_frame_is_drawable(frame)
         }
     }
 
@@ -1159,6 +1556,8 @@ impl FFmpegDecoder {
                 // copy_props appends side data and merges dictionaries. Retire those
                 // along with the pixels if this destination already has frame metadata.
                 if (!(*output).buf[0].is_null() && av_frame_is_writable(output) == 0)
+                    || (*output).width != (*target_frame).width
+                    || (*output).height != (*target_frame).height
                     || (*output).format == hw_pix_fmt as i32
                     || (*output).nb_side_data != 0
                     || !(*output).metadata.is_null()
@@ -1231,23 +1630,15 @@ impl FFmpegDecoder {
     }
 
     /// Decodes the frame at `seconds` of the stream, independent of the target fps and
-    /// the playback speed. The time is rounded to a microsecond first, so a time like
-    /// `19.2` shows the frame at 19.2 s and not the frame after it.
+    /// the playback speed. The time is rounded to the nearest tick of the stream's clock
+    /// first, so a time like `19.2` shows the frame at 19.2 s and not the frame after it.
     /// # Safety
     /// Generally safe but uses libav functions
     pub unsafe fn decode_at_seconds(&mut self, seconds: f64) -> Result<bool> {
-        unsafe {
-            let micros = (seconds.max(0.0) * 1_000_000.0).round() as i64;
-            let pts = av_rescale_q(
-                micros,
-                AVRational {
-                    num: 1,
-                    den: 1_000_000,
-                },
-                self.video_stream_info.time_base,
-            );
-            self.decode_up_to_pts(pts)
-        }
+        let time_base = self.video_stream_info.time_base;
+        let ticks_per_second = f64::from(time_base.den) / f64::from(time_base.num);
+        let pts = crate::video_types::video_frame_tick(seconds.max(0.0), ticks_per_second) as i64;
+        unsafe { self.decode_up_to_pts(pts) }
     }
 
     /// [`Self::decode_at_seconds`] for a part of the stream from `loop_start` to its end
@@ -1286,14 +1677,7 @@ impl FFmpegDecoder {
             // A recent frame leaves the stream position alone, so the worker that
             // reads in order continues without a seek.
             if let Some(frame) = self.recent_frame(target_pts) {
-                av_frame_unref(self.frame_buf.latest_av_frame);
-                let ret = av_frame_ref(self.frame_buf.latest_av_frame, frame);
-                if ret < 0 {
-                    return Err(FFramesMediaError::LibAVAudioDecodingError((
-                        ret,
-                        "Error reusing a decoded frame".to_string(),
-                    )));
-                }
+                self.show_recent(frame)?;
                 return Ok(true);
             }
 
@@ -1327,10 +1711,24 @@ impl FFmpegDecoder {
                 // Consume them before sending another packet (which could return EAGAIN).
                 let ret = avcodec_receive_frame(self.codec_ctx, self.recv_frame);
                 match ret {
+                    // The HEVC decoder of FFmpeg 9.0 keeps queued frames across a flush.
+                    0 if self.awaiting_seek_packet => {
+                        av_frame_unref(self.recv_frame);
+                        continue;
+                    }
                     0 => {
                         // AVI stores no presentation times, so use libav's estimate.
                         if (*self.recv_frame).pts == AV_NOPTS_VALUE {
                             (*self.recv_frame).pts = (*self.recv_frame).best_effort_timestamp;
+                        }
+                        if let Some(path) = &self.pending_color_warning
+                            && let Some((color, advice)) = self
+                                .video_stream_info
+                                .with_frame_color(self.recv_frame)
+                                .color_warning()
+                        {
+                            crate::log::warn!("{} uses {color}. {advice}", path.display());
+                            self.pending_color_warning = None;
                         }
                         av_frame_unref(target_frame);
                         av_frame_move_ref(target_frame, self.recv_frame);
@@ -1338,7 +1736,8 @@ impl FFmpegDecoder {
                         let due = (*target_frame).pts >= target_pts;
                         // Skipped frames are kept too, so the recent frames stay consecutive.
                         if due || self.recent_capacity > 0 {
-                            self.transfer_hardware_surface_data(target_frame)?;
+                            self.transfer_hardware_surface_data(target_frame)
+                                .inspect_err(|_| self.forget_recent())?;
                             self.remember(self.frame_buf.latest_av_frame);
                         }
                         if due {
@@ -1355,7 +1754,12 @@ impl FFmpegDecoder {
                                 .stream_duration()
                                 .is_some_and(|duration| target_pts < duration);
                         if shows_last_frame {
-                            self.transfer_hardware_surface_data(target_frame)?;
+                            // An earlier frame of `recent` may be shown now.
+                            if let Some(&last) = self.recent.back() {
+                                self.show_recent(last)?;
+                            } else {
+                                self.transfer_hardware_surface_data(target_frame)?;
+                            }
                         }
                         return Ok(shows_last_frame);
                     }
@@ -1373,9 +1777,22 @@ impl FFmpegDecoder {
                 let read_result = loop {
                     av_packet_unref(self.pkt);
                     let ret = av_read_frame(self.fmt_ctx, self.pkt);
-                    if ret < 0 || (*self.pkt).stream_index == self.video_stream_info.stream_index {
+                    if ret < 0 {
                         break ret;
                     }
+                    if (*self.pkt).stream_index != self.video_stream_info.stream_index {
+                        continue;
+                    }
+                    if std::mem::take(&mut self.awaiting_seek_packet)
+                        && let Some(start) = self.open_gop_preroll(target_pts)
+                    {
+                        self.seek_to_pts(start)?;
+                        // Retry once, the target stays the same.
+                        self.awaiting_seek_packet = false;
+                        self.last_pts = Some(target_pts);
+                        continue;
+                    }
+                    break ret;
                 };
                 if read_result < 0 && read_result != AVERROR_EOF {
                     av_packet_unref(self.pkt);
@@ -1417,6 +1834,31 @@ impl Drop for FFmpegDecoder {
     }
 }
 
+/// Names the file, the codec and its container tag. `FFmpeg` knows the names of codecs it
+/// was built without.
+unsafe fn missing_video_decoder(
+    fmt_ctx: *mut AVFormatContext,
+    stream: *mut AVStream,
+) -> FFramesMediaError {
+    let (url, codec, tag) = unsafe {
+        let params = &*(*stream).codecpar;
+        (
+            CStr::from_ptr((*fmt_ctx).url).to_string_lossy(),
+            CStr::from_ptr(avcodec_get_name(params.codec_id)).to_string_lossy(),
+            params.codec_tag.to_le_bytes(),
+        )
+    };
+    let file = Path::new(url.as_ref()).file_name().unwrap_or_default();
+    FFramesMediaError::LibAVVideoDecodingError((
+        AVERROR_DECODER_NOT_FOUND,
+        format!(
+            "This FFmpeg has no decoder for the video of {} (codec {codec}, tag {})",
+            file.to_string_lossy(),
+            tag.escape_ascii()
+        ),
+    ))
+}
+
 fn sample_aspect_ratio(stream: AVRational, codec: AVRational) -> Option<AVRational> {
     [stream, codec].into_iter().find(|ratio| {
         let (num, den) = (i64::from(ratio.num), i64::from(ratio.den));
@@ -1427,7 +1869,11 @@ fn sample_aspect_ratio(stream: AVRational, codec: AVRational) -> Option<AVRation
 /// Probe results describe the source, not the Vulkan surface. An 8-bit 4:2:0
 /// stream is commonly reported as planar YUV even when the driver returns NV12.
 /// Keep the configured decoder order if the format is unknown or incompatible.
-fn gpu_frame_candidate(format: AVPixelFormat, aspect: Option<AVRational>) -> bool {
+fn gpu_frame_candidate(
+    format: AVPixelFormat,
+    aspect: Option<AVRational>,
+    orientation: Orientation,
+) -> bool {
     use AVPixelFormat::{
         AV_PIX_FMT_NV12, AV_PIX_FMT_NV21, AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P,
     };
@@ -1435,6 +1881,8 @@ fn gpu_frame_candidate(format: AVPixelFormat, aspect: Option<AVRational>) -> boo
         format,
         AV_PIX_FMT_YUV420P | AV_PIX_FMT_YUVJ420P | AV_PIX_FMT_NV12 | AV_PIX_FMT_NV21
     ) && aspect.is_none_or(|ratio| ratio.num == ratio.den)
+        // Direct sampling cannot flip or rotate, even when the dimensions match.
+        && orientation == Orientation::default()
 }
 
 unsafe fn find_hw_acceleration_for_codec(
@@ -1601,12 +2049,12 @@ impl Drop for HostFrame {
     }
 }
 
-/// What a backend needs to draw the frames of a Vulkan stream from the GPU, the same for all
-/// of its frames: NV12 in a pool of images it can copy from.
+/// What a backend needs to draw the frames of a Vulkan pool from the GPU: NV12 images it can
+/// copy from.
 #[cfg(feature = "vulkan")]
 // `data` of a frames context is the `AVHWFramesContext` libav allocated.
 #[allow(clippy::cast_ptr_alignment)]
-unsafe fn gpu_stream_is_drawable(frame: *mut AVFrame) -> bool {
+unsafe fn gpu_pool_is_drawable(frame: *mut AVFrame) -> bool {
     /// `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`
     const TRANSFER_SRC: i32 = 0x1;
     unsafe {
@@ -1621,7 +2069,7 @@ unsafe fn gpu_stream_is_drawable(frame: *mut AVFrame) -> bool {
 }
 
 #[cfg(not(feature = "vulkan"))]
-unsafe fn gpu_stream_is_drawable(_frame: *mut AVFrame) -> bool {
+unsafe fn gpu_pool_is_drawable(_frame: *mut AVFrame) -> bool {
     false
 }
 
@@ -1757,6 +2205,20 @@ mod color_tests {
         assert_eq!(pixels, expected);
     }
 
+    #[test]
+    fn alpha_blocks_preserve_padding_and_incomplete_pixels() {
+        let pixels: Vec<u8> = (0..197).map(|i| (i * 59) as u8).collect();
+        for len in 0..192 {
+            let mut expected = pixels.clone();
+            let mut actual = pixels.clone();
+            let end = 1 + len / 4 * 4;
+            expected[1..end]
+                .copy_from_slice(&PreloadedImageData::blend_rgba_slice(&pixels[1..end]));
+            premultiply_alpha(&mut actual[1..=len]);
+            assert_eq!(actual, expected);
+        }
+    }
+
     struct TestFrame(*mut AVFrame);
 
     impl TestFrame {
@@ -1815,9 +2277,12 @@ mod color_tests {
             stream_index: 0,
             width,
             height,
+            orientation: Orientation::default(),
             display_width: width,
             display_height: height,
             color_space: space,
+            primaries: AVColorPrimaries::AVCOL_PRI_UNSPECIFIED,
+            transfer: AVColorTransferCharacteristic::AVCOL_TRC_UNSPECIFIED,
             color_range: range,
             time_base: AVRational { num: 1, den: 30 },
             frame_rate: AVRational { num: 30, den: 1 },
@@ -1875,6 +2340,38 @@ mod color_tests {
                 assert!(actual.abs_diff(expected) <= 2, "{pixel:?} != {expected:?}");
             }
             assert_eq!(pixel[3], 255);
+        }
+    }
+
+    #[test]
+    fn high_depth_rgb_ignores_the_yuv_matrix_tag() {
+        // DNxHR 444 is tagged BT.709 even when it holds RGB.
+        let mut scaler = scaler(
+            AVColorSpace::AVCOL_SPC_BT709,
+            AVColorRange::AVCOL_RANGE_UNSPECIFIED,
+        );
+        let frame = TestFrame::new(AVPixelFormat::AV_PIX_FMT_GBRP10LE);
+        for (plane, value) in [85u16, 213, 120].into_iter().enumerate() {
+            let row = (value << 2).to_le_bytes().repeat(WIDTH as usize);
+            for y in 0..HEIGHT {
+                unsafe {
+                    let start = (y * (*frame.0).linesize[plane]) as isize;
+                    ptr::copy_nonoverlapping(
+                        row.as_ptr(),
+                        (*frame.0).data[plane].offset(start),
+                        row.len(),
+                    );
+                }
+            }
+        }
+        let half = FrameConvertOptions {
+            resize: ResizeVideoFrame {
+                width: 16,
+                height: 8,
+            },
+        };
+        for options in [None, Some(half)] {
+            assert_conversion(&mut scaler, &frame, options, [120, 85, 213, 255]);
         }
     }
 
@@ -2101,6 +2598,7 @@ mod color_tests {
 #[test]
 fn only_likely_nv12_streams_prefer_the_shared_decoder() {
     use AVPixelFormat::*;
+    let identity = Orientation::default();
     let square = AVRational { num: 1, den: 1 };
     let wide = AVRational { num: 4, den: 3 };
     let unknown = AVRational { num: 0, den: 1 };
@@ -2112,15 +2610,18 @@ fn only_likely_nv12_streams_prefer_the_shared_decoder() {
     ] {
         assert!(gpu_frame_candidate(
             format,
-            sample_aspect_ratio(square, wide)
+            sample_aspect_ratio(square, wide),
+            identity
         ));
         assert!(gpu_frame_candidate(
             format,
-            sample_aspect_ratio(unknown, unknown)
+            sample_aspect_ratio(unknown, unknown),
+            identity
         ));
         assert!(!gpu_frame_candidate(
             format,
-            sample_aspect_ratio(unknown, wide)
+            sample_aspect_ratio(unknown, wide),
+            identity
         ));
     }
     for format in [
@@ -2130,7 +2631,7 @@ fn only_likely_nv12_streams_prefer_the_shared_decoder() {
         AV_PIX_FMT_YUVA420P,
         AV_PIX_FMT_NONE,
     ] {
-        assert!(!gpu_frame_candidate(format, Some(square)));
+        assert!(!gpu_frame_candidate(format, Some(square), identity));
     }
 }
 

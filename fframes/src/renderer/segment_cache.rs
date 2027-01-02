@@ -720,8 +720,17 @@ impl SegmentPlan {
 
     /// Hands out the frames of the segments to draw.
     pub fn scheduler(&self, workers: usize) -> FrameScheduler {
+        self.scheduler_with_max_runs(workers, workers)
+    }
+
+    pub fn scheduler_with_max_runs(&self, workers: usize, max_runs: usize) -> FrameScheduler {
         let Some(cache) = &self.cache else {
-            return FrameScheduler::new(self.total_frames, workers, self.min_segment_frames);
+            return FrameScheduler::with_max_runs(
+                self.total_frames,
+                workers,
+                self.min_segment_frames,
+                max_runs,
+            );
         };
         *cache.draw_started.lock().unwrap() = Some(Instant::now());
         let missing: Vec<Range<usize>> = cache
@@ -730,7 +739,7 @@ impl SegmentPlan {
             .filter(|segment| !segment.hit)
             .map(|segment| segment.frames.clone())
             .collect();
-        FrameScheduler::for_segments(&missing, workers)
+        FrameScheduler::for_segments(&missing, workers, max_runs, false)
     }
 
     /// Checks a frame the render built against the hash pass. A frame that differs keeps

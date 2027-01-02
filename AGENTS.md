@@ -376,7 +376,7 @@ let slide = frame.animate(&fframes::timeline!(
 let opacity = frame.animate(&fframes::timeline!(at 0.0 => 0.3, animate 0.0_f32 => 1.0, Easing::EaseOut));
 ```
 
-- Before the first keyframe the value is `from`; after the last it stays at `to`.
+- Before the first keyframe the value is `from` (a rotation already has the pivot of `to`); after the last it stays at `to`.
 - `frame.animate_loop(&anim)` wraps the time around the animation's total duration.
 - Easings: `Linear`, `EaseIn`, `EaseOut`, `EaseInOut`, `CubicBezier(x1, y1, x2, y2)`,
   `Spring { mass, stiffness, damping }`. A spring computes its own settle time; an explicit
@@ -503,7 +503,8 @@ impl Video for MyVideo<'_> {
 ```
 
 Scenes must be zero-sized or borrowed from `&self`. `Overlap::{Previous, Next, PreviousAndNext}`
-lets scenes cross-fade; `ctx.get_scene_info(&scene)` gives the resolved frame range.
+lets scenes cross-fade; `frame.scene_info(ctx)` gives the index and frame range of the scene
+being rendered, `ctx.get_scene_info(&scene)` those of any other scene.
 
 ### 7. Video sources, audio visualisation, subtitles
 
@@ -594,9 +595,9 @@ Two renderers draw the same picture:
 - With `fframes = { features = ["3d", "wgpu"] }` the renderer uses wgpu (Vulkan, Metal, DX12).
   A frame differs from the CPU frame by less than one 8-bit step on average. Without a GPU
   it falls back to the CPU. `Renderer::new(w, h).cpu()` forces the CPU.
-- With `fframes_skia_renderer = { features = ["vulkan", "wgpu"] }` as well, the 3D stays on
-  the GPU: Skia draws the wgpu texture in place and converts the frame for the encoder.
-  Nothing is read back. Other backends (the CPU backend, Metal, the editor) get pixels.
+- Enable the `metal-wgpu` feature of `fframes_skia_renderer` for Metal or its `wgpu` feature
+  for Vulkan. Skia then draws the 3D texture in place on the shared GPU. Without a shared
+  device, the renderer returns pixels.
 
 Without these features nothing of wgpu compiles.
 
@@ -649,8 +650,8 @@ svgr!(<image href={image.href()} x="0" y="0" width="1920" height="1080" />)
 
 ### 7e. Your own wgpu passes (`fframes::wgpu_layer`)
 
-With `fframes = { features = ["wgpu"] }` and the Skia Vulkan backend's `wgpu` feature,
-anything rendered with wgpu goes into a frame the way fframes_three_d does:
+Enable `wgpu` on `fframes` and `metal-wgpu` (Metal) or `wgpu` (Vulkan) on
+`fframes_skia_renderer` to draw a wgpu texture in a frame.
 
 ```rust
 use fframes::wgpu;
@@ -679,8 +680,9 @@ svgr!(<image href={layer.href()} x="0" y="0" width="1920" height="1080" />)
   may outlive the backend context (`SkiaVulkanCtx`); they hold the GPU memory until then.
 - Every Skia context then submits to the wgpu queue. The queue orders a layer before the
   frame that samples it. Submit only with `gpu.submit`, which holds the backend's queue lock.
-- The tiny-skia CPU backend draws no layers. Do not keep a shared `SkiaVulkanCtx` alive
-  while it renders.
+- The tiny-skia CPU backend needs pixels. Exports, the CLI and the native player select the
+  backend on each worker. For a standalone `Previewer`, pass
+  `.with_svgr_rasterizer(backend.svgr_rasterizer())` so another active device cannot take over.
 
 ### 7c. Audio mix
 
@@ -836,6 +838,7 @@ See `examples/teej-podcast/src/main.rs`.
 | `onion RANGE -n 6` | frames blended into one image, shows the path of a movement |
 | `svg TIME` | the frame as SVG after conversion |
 | `timeline` | size, fps, scenes with frame and second ranges, audio tracks |
+| `fonts [--json]` | list available font faces by family, weight and style, with their media or system source |
 | `inspect [RANGE] [--every 0.25s] [--pops]` | missing media/fonts/glyphs, text cut by the canvas edge, NaN transforms, panics; exit code 2 on errors. `--pops` also renders every frame small and warns about pops: parts that change in one frame between still frames (an element appearing, vanishing or jumping in front of another) |
 | `inspect --overlaps [--zone x,y,w,h[:name]] [--check-overlap id[:allow]]` | also reports overlap facts from the exact boxes, as warnings naming the ids: text over text (by glyph boxes), a pinned, `about` or checked element over another named element that is not its target (share of the element's part boxes, from 2%), `about` elements further than `within` from their target or shown without it, text in a `--zone` (`viewBox` units). A fact that stops and comes back is one line per episode, with its times, scenes and the frame where it is largest |
 | `frame TIMES --overlaps [--zone ...] [--check-overlap ...]` | the frames with the facts of `inspect --overlaps` drawn over them: checked elements green (no fact) or red (named in one), targets blue and dashed with a line from their element, overlaps filled red, zones amber; lists the same facts |

@@ -2,6 +2,11 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 #[cfg(not(target_arch = "wasm32"))]
+mod sequence;
+#[cfg(not(target_arch = "wasm32"))]
+pub use sequence::ImageSequence;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub use usvgr::PreloadedImageData;
 
 /// A more efficient version of `Cow` that is cheap to clone
@@ -26,6 +31,20 @@ impl OwnedSharedString {
     }
 }
 
+// Only immutable bytes compiled into this WASM module live here. Nested
+// scenes can have their own media structs and even reuse the same filename.
+#[cfg(target_arch = "wasm32")]
+thread_local! {
+    static EMBEDDED_IMAGES: std::cell::RefCell<Vec<&'static [u8]>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Look up an embedded image marker in the module that produced the SVG.
+#[cfg(target_arch = "wasm32")]
+pub fn embedded_web_image(href: &str) -> Option<&'static [u8]> {
+    let index: usize = href.strip_prefix("fframes:asset-")?.parse().ok()?;
+    EMBEDDED_IMAGES.with_borrow(|images| images.get(index).copied())
+}
+
 #[derive(Debug, Clone)]
 pub struct ImageData<'a> {
     pub filename: String,
@@ -38,6 +57,9 @@ pub struct ImageData<'a> {
     /// base64, blob, url, etc
     #[cfg(target_arch = "wasm32")]
     web_source_data: OwnedSharedString,
+    /// Encoded file bytes for a browser blob URL. Shared by render snapshots.
+    #[cfg(target_arch = "wasm32")]
+    pub web_bytes: Option<Arc<[u8]>>,
     #[cfg(target_arch = "wasm32")]
     _marker: std::marker::PhantomData<&'a ()>,
 
@@ -51,7 +73,30 @@ pub struct ImageData<'a> {
     pub exif_data: Arc<std::sync::OnceLock<Option<ExifData>>>,
 }
 
-impl<'a> ImageData<'a> {
+impl ImageData<'_> {
+    /// Intern the original file once so each frame only carries a short identifier.
+    #[cfg(target_arch = "wasm32")]
+    pub fn from_embedded_web_image(
+        data: &'static [u8],
+        filename: String,
+        metadata: ImageMetadata,
+    ) -> Self {
+        let index = EMBEDDED_IMAGES.with_borrow_mut(|images| {
+            if let Some(index) = images.iter().position(|&entry| std::ptr::eq(entry, data)) {
+                return index;
+            }
+            images.push(data);
+            images.len() - 1
+        });
+        let marker = format!("fframes:asset-{index}");
+        Self::new_from_web_source(
+            OwnedSharedString::new_owned(marker.as_str()),
+            marker,
+            filename,
+            metadata,
+        )
+    }
+
     #[cfg(target_arch = "wasm32")]
     pub fn href(&self) -> &str {
         crate::IS_PREVIEW_RENDERING.with(|force_base64| {
@@ -83,8 +128,10 @@ impl<'a> ImageData<'a> {
             exif_data: Arc::new(std::sync::OnceLock::new()),
         }
     }
+}
 
-    #[cfg(not(target_arch = "wasm32"))]
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> ImageData<'a> {
     pub fn new_from_bytes(filename: &str, bytes: &'a [u8]) -> crate::Result<Self> {
         let image = decode_image(filename, bytes)?;
         let metadata = ImageMetadata {
@@ -95,12 +142,27 @@ impl<'a> ImageData<'a> {
         Ok(Self {
             filename: filename.to_string(),
             metadata,
-            #[cfg(not(target_arch = "wasm32"))]
             image: Arc::new(image),
             container_bytes: Some(bytes),
             #[cfg(feature = "exif")]
             exif_data: Arc::new(std::sync::OnceLock::new()),
         })
+    }
+}
+
+impl ImageData<'_> {
+    #[cfg(target_arch = "wasm32")]
+    /// Wrap an in-memory PNG for SVG playback and nested texture decoding.
+    pub fn from_web_png(png: &[u8], width: u32, height: u32) -> Self {
+        use base64::Engine;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(png);
+        let url = format!("data:image/png;base64,{encoded}");
+        Self::new_from_web_source(
+            OwnedSharedString::new_owned(url.as_str()),
+            url,
+            String::new(),
+            ImageMetadata { width, height },
+        )
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -114,7 +176,8 @@ impl<'a> ImageData<'a> {
             filename,
             metadata,
             web_url: file_url,
-            web_source_data: data.clone(),
+            web_source_data: data,
+            web_bytes: None,
             #[cfg(feature = "exif")]
             exif_data: Arc::new(std::sync::OnceLock::new()),
             _marker: std::marker::PhantomData,
@@ -132,18 +195,10 @@ impl<'a> ImageData<'a> {
 
     #[cfg(target_arch = "wasm32")]
     pub fn get_container_bytes(&self) -> crate::Result<Cow<'_, [u8]>> {
-        use base64::Engine;
-        use base64::engine::general_purpose::STANDARD as base64_engine;
-
-        let encoded_str = self.web_source_data.as_str();
-        let base64_str = if let Some(index) = encoded_str.find("base64,") {
-            &encoded_str[index + 7..] // 7 is the length of "base64,"
-        } else {
-            encoded_str
-        };
-
-        let bytes = base64_engine.decode(base64_str)?;
-        Ok(Cow::Owned(bytes))
+        if let Some(bytes) = &self.web_bytes {
+            return Ok(Cow::Borrowed(bytes));
+        }
+        web_image_bytes(self.web_source_data.as_str())
     }
 
     /// Parses the EXIF data from the container on request, caches all the data and returns
@@ -160,6 +215,22 @@ impl<'a> ImageData<'a> {
 
         exif_data.0.get_field(tag, exif::In::PRIMARY)
     }
+}
+
+/// Borrow an embedded file or decode a data URL supplied by a project.
+#[cfg(target_arch = "wasm32")]
+pub fn web_image_bytes(source: &str) -> crate::Result<Cow<'static, [u8]>> {
+    use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
+
+    if let Some(data) = embedded_web_image(source) {
+        return Ok(Cow::Borrowed(data));
+    }
+    let encoded = source
+        .split_once("base64,")
+        .map_or(source, |(_, data)| data);
+    Ok(Cow::Owned(
+        STANDARD_NO_PAD.decode(encoded.trim_end_matches('='))?,
+    ))
 }
 
 /// An image of premultiplied RGBA pixels, `width * 4` bytes per row. Each image gets a new
@@ -202,12 +273,25 @@ pub fn image_pixels(
     Some(Arc::clone(image))
 }
 
+/// Decodes an image upright: phones store a portrait photo sideways and put the rotation
+/// into the EXIF orientation.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn decode_image(
     filename: &str,
     data: &[u8],
 ) -> crate::error::Result<usvgr::PreloadedImageData> {
-    let image = image::load_from_memory(data)?;
+    use image::ImageDecoder;
+
+    let format = image::guess_format(data)?;
+    let mut decoder =
+        image::ImageReader::with_format(std::io::Cursor::new(data), format).into_decoder()?;
+    // `ImageReader::decode` reserves the pixels too, `from_decoder` does not.
+    let mut limits = image::Limits::default();
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let orientation = decoder.orientation()?;
+    let mut image = image::DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
     let has_alpha = image.color().has_alpha();
     let (width, height) = (image.width(), image.height());
     // A photo has tens of megabytes of pixels: convert and blend them without a copy.

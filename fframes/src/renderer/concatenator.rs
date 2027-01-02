@@ -1,18 +1,21 @@
 use super::{
     encoder::{Encoder, write_header},
-    encoder_frame::EncoderFrame,
+    ffmpeg_helper::c_path,
     renderer_error::{RenderEncodingError, RenderEncodingResult},
     stream::Stream,
     stream::StreamVariant,
 };
 pub use crate::ffmpeg_action;
-use crate::{AudioTimelineSamples, AudioTimelineUnit, FFramesContext, ResolvedAudioMap};
+use crate::{AudioTimelineSamples, EncoderOptions, FFramesContext, ResolvedAudioMap};
 use crate::{RenderOptions, ffmpeg_sys_fframes::*};
 use std::{
-    ffi::CString,
     path::{Path, PathBuf},
     sync::Arc,
 };
+
+mod audio;
+#[doc(hidden)]
+pub use audio::prepare_render_audio;
 
 pub struct AvPacketAutoFree {
     av_packet: *mut AVPacket,
@@ -52,14 +55,26 @@ impl Drop for AvPacketAutoFree {
     }
 }
 
-unsafe fn open_file_stream(
+/// The video stream to copy: the first one that is not cover art. The parameters and the
+/// packets of the output come from the same one.
+unsafe fn video_stream(input: *const AVFormatContext) -> Option<*mut AVStream> {
+    unsafe {
+        std::slice::from_raw_parts((*input).streams, (*input).nb_streams as usize)
+            .iter()
+            .copied()
+            .find(|&stream| {
+                (*(*stream).codecpar).codec_type == AVMediaType::AVMEDIA_TYPE_VIDEO
+                    && (*stream).disposition & AV_DISPOSITION_ATTACHED_PIC == 0
+            })
+    }
+}
+
+unsafe fn open_video_stream(
     filename: &Path,
     input_format_ctx: &mut *mut AVFormatContext,
-    codec_type: AVMediaType,
 ) -> RenderEncodingResult<*mut AVStream> {
     unsafe {
-        let input_file = CString::new(filename.to_string_lossy().as_ref())
-            .map_err(RenderEncodingError::CStringError)?;
+        let input_file = c_path(filename)?;
 
         ffmpeg_action!(
             avformat_open_input(
@@ -76,72 +91,59 @@ unsafe fn open_file_stream(
             RenderEncodingError::CantOpenFile(filename.to_owned())
         );
 
-        let streams = std::slice::from_raw_parts_mut(
-            (*(*input_format_ctx)).streams,
-            (*(*input_format_ctx)).nb_streams as usize,
-        );
-
-        let mut input_stream = std::ptr::null_mut();
-        for stream in streams {
-            let codec = (*stream.to_owned()).codecpar;
-
-            if (*codec).codec_type == codec_type {
-                input_stream = *stream;
-                break;
-            }
-        }
-
-        if input_stream.is_null() {
-            Err(RenderEncodingError::MissingVideoStreamInFile(
-                filename.to_owned(),
-            ))
-        } else {
-            Ok(input_stream)
-        }
+        video_stream(*input_format_ctx)
+            .ok_or_else(|| RenderEncodingError::MissingVideoStreamInFile(filename.to_owned()))
     }
 }
 
-/// Subsequent H.264/HEVC MP4 segments can be copied using their sample tables.
+/// MP4 has sample tables. For VP9 in `WebM` we have the project's frame clock.
 /// The first segment is still probed to obtain the complete output codec parameters.
 unsafe fn can_copy_segment_from_header(
     input: *const AVFormatContext,
     output_video: *const AVStream,
 ) -> bool {
     unsafe {
-        if (*input).iformat != av_find_input_format(c"mov".as_ptr()) || (*input).nb_streams != 1 {
+        if (*input).nb_streams != 1 {
             return false;
         }
 
         let stream = &**(*input).streams;
         let codec = &*stream.codecpar;
         let output_codec = &*(*output_video).codecpar;
-        codec.codec_type == AVMediaType::AVMEDIA_TYPE_VIDEO
-            && matches!(
-                codec.codec_id,
-                AVCodecID::AV_CODEC_ID_H264 | AVCodecID::AV_CODEC_ID_HEVC
-            )
-            && codec.codec_id == output_codec.codec_id
-            && codec.width == output_codec.width
-            && codec.height == output_codec.height
-            && codec.extradata_size > 0
-            && stream.time_base.num > 0
-            && stream.time_base.den > 0
-            && stream.start_time != AV_NOPTS_VALUE
-            && stream.nb_frames > 0
+        if codec.codec_type != AVMediaType::AVMEDIA_TYPE_VIDEO
+            || codec.codec_id != output_codec.codec_id
+            || codec.width != output_codec.width
+            || codec.height != output_codec.height
+            || stream.time_base.num <= 0
+            || stream.time_base.den <= 0
+        {
+            return false;
+        }
+        match codec.codec_id {
+            AVCodecID::AV_CODEC_ID_H264 | AVCodecID::AV_CODEC_ID_HEVC => {
+                (*input).iformat == av_find_input_format(c"mov".as_ptr())
+                    && codec.extradata_size > 0
+                    && stream.start_time != AV_NOPTS_VALUE
+                    && stream.nb_frames > 0
+            }
+            AVCodecID::AV_CODEC_ID_VP9 => {
+                (*input).iformat == av_find_input_format(c"matroska".as_ptr())
+                    && (*output_video).avg_frame_rate.num > 0
+            }
+            _ => false,
+        }
     }
 }
 
-unsafe fn create_encoder_copy_from_file(
-    file: &Path,
+/// Sets up the output streams without opening or truncating the file.
+unsafe fn allocate_output(
     output: &Path,
-    render_options: &RenderOptions,
-) -> Result<Encoder, RenderEncodingError> {
+    audio_options: Option<&EncoderOptions>,
+) -> RenderEncodingResult<Encoder> {
     unsafe {
-        let mut input_format_ctx: *mut AVFormatContext = std::ptr::null_mut();
         let mut output_format_ctx: *mut AVFormatContext = std::ptr::null_mut();
 
-        let output_file = CString::new(output.to_string_lossy().as_ref())
-            .map_err(RenderEncodingError::CStringError)?;
+        let output_file = c_path(output)?;
         ffmpeg_action!(
             avformat_alloc_output_context2(
                 &raw mut output_format_ctx,
@@ -169,33 +171,108 @@ unsafe fn create_encoder_copy_from_file(
             ));
         }
 
-        let input_video_stream =
-            open_file_stream(file, &mut input_format_ctx, AVMediaType::AVMEDIA_TYPE_VIDEO)
-                .inspect_err(|_| avformat_close_input(&raw mut input_format_ctx))?;
+        if let Some(options) = audio_options {
+            encoder.audio_stream = Some(Stream::make_audio(output_format_ctx, options)?);
+        }
+        Ok(encoder)
+    }
+}
+
+/// The `WebM` muxer refuses a codec only after the output file was truncated. Other muxers
+/// take codecs that their query rejects, so they are left alone.
+unsafe fn check_webm_codecs(encoder: &Encoder) -> RenderEncodingResult<()> {
+    unsafe {
+        let oc = &*encoder.oc;
+        if oc.oformat != av_guess_format(c"webm".as_ptr(), std::ptr::null(), std::ptr::null()) {
+            return Ok(());
+        }
+        for stream in std::iter::once(&encoder.video_stream).chain(&encoder.audio_stream) {
+            let id = (*(*stream.st).codecpar).codec_id;
+            if avformat_query_codec(oc.oformat, id, oc.strict_std_compliance) == 0 {
+                let codec = std::ffi::CStr::from_ptr(avcodec_get_name(id)).to_string_lossy();
+                return Err(RenderEncodingError::Internal(format!(
+                    "WebM does not support {codec}. Use VP8, VP9 or AV1 with Opus or Vorbis, or another container."
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+enum SegmentTiming {
+    Rendered,
+    Source,
+}
+
+unsafe fn copy_segments(
+    encoder: &mut Encoder,
+    files: &[PathBuf],
+    output: &Path,
+    fps: i32,
+    timing: SegmentTiming,
+) -> RenderEncodingResult<()> {
+    let file = files
+        .first()
+        .ok_or_else(|| RenderEncodingError::InvalidArgument("no video segments".to_owned()))?;
+    unsafe {
+        let output_file = c_path(output)?;
+        let output_video_stream = encoder.video_stream.st;
+        let mut input_format_ctx = std::ptr::null_mut();
+        let input_video_stream = open_video_stream(file, &mut input_format_ctx)
+            .inspect_err(|_| avformat_close_input(&raw mut input_format_ctx))?;
         (*output_video_stream).time_base = (*input_video_stream).time_base;
         crate::media::libav_log::clear_last_error();
-        let status = avcodec_parameters_copy(
+        let mut status = avcodec_parameters_copy(
             (*output_video_stream).codecpar,
             (*input_video_stream).codecpar,
         );
+        // Rendered segments have the project's frame rate. External files may not.
+        // Preserve the existing VP9 clock and header-only path in both cases.
+        let matroska = (*input_format_ctx).iformat == av_find_input_format(c"matroska".as_ptr());
+        let rendered_matroska = matroska && matches!(timing, SegmentTiming::Rendered);
+        if rendered_matroska
+            || (matroska
+                && (*(*input_video_stream).codecpar).codec_id == AVCodecID::AV_CODEC_ID_VP9)
+        {
+            (*output_video_stream).avg_frame_rate = AVRational { num: fps, den: 1 };
+        }
+        // WebM stores VP8/VP9 alpha in packet side data. The decoder reports
+        // YUV420P for the color stream, so codec parameters alone lose the
+        // track flag that tells players to read the alpha plane.
+        if status >= 0 {
+            let alpha = av_dict_get(
+                (*input_video_stream).metadata,
+                c"alpha_mode".as_ptr(),
+                std::ptr::null(),
+                0,
+            );
+            if !alpha.is_null() {
+                status = av_dict_set(
+                    &raw mut (*output_video_stream).metadata,
+                    c"alpha_mode".as_ptr(),
+                    (*alpha).value,
+                    0,
+                );
+            }
+        }
         avformat_close_input(&raw mut input_format_ctx);
         if status < 0 {
             return Err(super::encoder::ffmpeg_error_with_cause(status));
         }
-        encoder.audio_stream = Some(Stream::make_audio(
-            output_format_ctx,
-            &render_options.audio_encoder_options,
-        )?);
+        check_webm_codecs(encoder)?;
         ffmpeg_action!(
             avio_open(
-                &raw mut (*output_format_ctx).pb,
+                &raw mut (*encoder.oc).pb,
                 output_file.as_ptr(),
                 AVIO_FLAG_WRITE,
             ),
             RenderEncodingError::CantOpenFile(output.to_owned())
         );
-        write_header(&mut encoder, true)?;
-        Ok(encoder)
+        write_header(encoder, true)?;
+        encoder.fill_streams_from_files(
+            files,
+            rendered_matroska.then_some(AVRational { num: 1, den: fps }),
+        )
     }
 }
 
@@ -224,117 +301,23 @@ unsafe fn validate_non_monotous_dts(
 }
 
 impl Encoder {
-    pub unsafe fn fill_audio_stream(
+    unsafe fn fill_streams_from_files(
         &self,
-        audio_map: Option<&ResolvedAudioMap<AudioTimelineSamples>>,
-        ctx: &FFramesContext,
-        frame_range: std::ops::Range<usize>,
-        mix_options: crate::AudioMixOptions,
-        logger: &Arc<dyn super::fframes_logger::FFramesLogger>,
+        files: &[PathBuf],
+        matroska_frame_base: Option<AVRational>,
     ) -> Result<(), RenderEncodingError> {
-        unsafe {
-            if let (Some(audio_map), Some(audio_stream)) = (audio_map, self.audio_stream.as_ref()) {
-                // The encoder may run at another rate than requested (Opus is 48 kHz only);
-                // mix at the rate it actually encodes.
-                let output_time_base = crate::TimeBase {
-                    fps: ctx.time_base.fps,
-                    sample_rate: (*audio_stream.enc).sample_rate as usize,
-                };
-                let first_sample =
-                    AudioTimelineSamples::from_frames(frame_range.start, &output_time_base)
-                        .as_usize();
-                let end_sample =
-                    AudioTimelineSamples::from_frames(frame_range.end, &output_time_base)
-                        .as_usize();
-                let total_samples =
-                    AudioTimelineSamples::from_frames(ctx.duration_in_frames, &output_time_base)
-                        .as_usize();
-                let stream_samples = end_sample - first_sample;
-
-                let mut mixer = crate::AudioMixer::new_rescaled(
-                    Some(audio_map),
-                    ctx.time_base.sample_rate,
-                    ctx.media_source,
-                    output_time_base.sample_rate,
-                    first_sample..end_sample,
-                    total_samples,
-                    mix_options,
-                );
-                for file in mixer.missing_files() {
-                    logger.warn(&format!(
-                        "audio \"{file}\" is in the audio map but not in the media provider"
-                    ));
-                }
-
-                let mut audio_frame = EncoderFrame::new(audio_stream)?;
-                let capabilities = (*(*audio_stream.enc).codec).capabilities;
-                let variable_frame_size =
-                    capabilities & AV_CODEC_CAP_VARIABLE_FRAME_SIZE as i32 != 0;
-                let small_last_frame =
-                    variable_frame_size || capabilities & AV_CODEC_CAP_SMALL_LAST_FRAME as i32 != 0;
-                // Variable frame size encoders (pcm) report 0, the frame buffer holds 10000.
-                let frame_size = match (*audio_stream.enc).frame_size as usize {
-                    0 => 4096,
-                    size => size,
-                };
-
-                // Progress reporting must never abort the encoding itself.
-                let _ = logger.init_audio_encoding(stream_samples.div_ceil(frame_size));
-
-                let mut left = vec![0.; frame_size];
-                let mut right = vec![0.; frame_size];
-                let mut audio_frame_pts = 0usize;
-                while audio_frame_pts < stream_samples {
-                    let remaining = stream_samples - audio_frame_pts;
-                    let samples = if small_last_frame {
-                        remaining.min(frame_size)
-                    } else {
-                        frame_size
-                    };
-
-                    left.fill(0.);
-                    right.fill(0.);
-                    let mixed = remaining.min(samples);
-                    mixer.render(
-                        first_sample + audio_frame_pts,
-                        &mut left[..mixed],
-                        &mut right[..mixed],
-                    );
-
-                    audio_frame.fill_from_stereo(
-                        audio_frame_pts as i64,
-                        &left[..samples],
-                        &right[..samples],
-                    )?;
-                    self.send_frame(audio_stream, &audio_frame)?;
-
-                    logger.log_audio_frame();
-                    audio_frame_pts += samples;
-                }
-                self.flush_stream(audio_stream)?;
-
-                // The encoder holds back its last frames (AAC has a 1024 sample delay).
-                self.flush_stream(audio_stream)?;
-                logger.finish_audio_encoding();
-            }
-
-            Ok(())
-        }
-    }
-
-    unsafe fn fill_streams_from_files(&self, files: &[PathBuf]) -> Result<(), RenderEncodingError> {
         unsafe {
             let mut last_video_mux_dts: Option<i64> = None;
             let mut next_video_start = 0i64;
             let mut last_audio_mux_dts: Option<i64> = None;
             let mut packet = AvPacketAutoFree::new();
+            let mut frame_index = 0;
 
             for file in files {
                 let mut input_format_ctx = std::ptr::null_mut();
 
                 // Open the file once and find both video and audio streams
-                let input_file = CString::new(file.to_string_lossy().as_ref())
-                    .map_err(RenderEncodingError::CStringError)?;
+                let input_file = c_path(file)?;
 
                 ffmpeg_action!(
                     avformat_open_input(
@@ -347,7 +330,7 @@ impl Encoder {
                 );
 
                 // Probing decodes frames even though these segments are only remuxed.
-                // MP4 already provides packet timing; other inputs retain full probing.
+                // Only skip it when we can recover the timing without decoding.
                 if !can_copy_segment_from_header(input_format_ctx, self.video_stream.st) {
                     ffmpeg_action!(
                         avformat_find_stream_info(input_format_ctx, std::ptr::null_mut()),
@@ -355,33 +338,20 @@ impl Encoder {
                     );
                 }
 
-                let streams = std::slice::from_raw_parts_mut(
-                    (*input_format_ctx).streams,
-                    (*input_format_ctx).nb_streams as usize,
-                );
-
-                let mut input_video_stream = std::ptr::null_mut();
-                let mut input_audio_stream = std::ptr::null_mut();
-
-                // Find video and audio streams
-                for stream in streams {
-                    let codec = (*stream.to_owned()).codecpar;
-                    match (*codec).codec_type {
-                        AVMediaType::AVMEDIA_TYPE_VIDEO => input_video_stream = *stream,
-                        AVMediaType::AVMEDIA_TYPE_AUDIO => input_audio_stream = *stream,
-                        _ => {}
-                    }
-                }
-
-                if input_video_stream.is_null() {
+                let Some(input_video_stream) = video_stream(input_format_ctx) else {
                     avformat_close_input(&raw mut input_format_ctx);
                     return Err(RenderEncodingError::MissingVideoStreamInFile(
                         file.to_owned(),
                     ));
-                }
+                };
 
                 let mut video_shift: Option<i64> = None;
                 let mut file_video_end = next_video_start;
+                let rate = (*self.video_stream.st).avg_frame_rate;
+                let webm_vp9 = (*(*input_video_stream).codecpar).codec_id
+                    == AVCodecID::AV_CODEC_ID_VP9
+                    && rate.num > 0
+                    && (*input_format_ctx).iformat == av_find_input_format(c"matroska".as_ptr());
 
                 loop {
                     let res = av_read_frame(input_format_ctx, packet.get());
@@ -398,40 +368,90 @@ impl Encoder {
                     let codec_type = (*(*input_stream).codecpar).codec_type;
 
                     match codec_type {
-                        AVMediaType::AVMEDIA_TYPE_VIDEO => {
+                        AVMediaType::AVMEDIA_TYPE_VIDEO if input_stream == input_video_stream => {
                             // Handle video packet (preserve original keyframe flags)
                             packet.get_mut().stream_index = (*self.video_stream.st).index;
 
-                            av_packet_rescale_ts(
-                                packet.get(),
-                                (*input_video_stream).time_base,
-                                (*self.video_stream.st).time_base,
-                            );
+                            let output_base = (*self.video_stream.st).time_base;
+                            if webm_vp9 {
+                                // Our VP9 segments emit one packet per displayed frame.
+                                // WebM often gives it no duration. Round the absolute
+                                // endpoint so segment boundaries cannot lose a frame
+                                // or accumulate millisecond rounding at e.g. 60 fps.
+                                frame_index += 1;
+                                let end = av_rescale_q(
+                                    frame_index,
+                                    AVRational {
+                                        num: rate.den,
+                                        den: rate.num,
+                                    },
+                                    output_base,
+                                );
+                                let raw = packet.get_mut();
+                                raw.pts = file_video_end;
+                                raw.dts = file_video_end;
+                                raw.duration = end - file_video_end;
+                            } else if let Some(frame_base) = matroska_frame_base {
+                                // Packet order is decode order, not presentation order. Convert
+                                // the PTS and origin separately before subtracting: the difference
+                                // between two rounded millisecond times can be off by a frame.
+                                let input = &*input_video_stream;
+                                let frame = |t| av_rescale_q(t, input.time_base, frame_base);
+                                let timestamp = |i| av_rescale_q(i, frame_base, output_base);
+                                let raw = packet.get_mut();
+                                if raw.pts == AV_NOPTS_VALUE {
+                                    avformat_close_input(&raw mut input_format_ctx);
+                                    return Err(RenderEncodingError::CantWriteFrame(
+                                        "Matroska video packet has no presentation timestamp"
+                                            .into(),
+                                    ));
+                                }
+                                let shift = *video_shift.get_or_insert_with(|| {
+                                    let start = match input.start_time {
+                                        AV_NOPTS_VALUE => raw.pts,
+                                        t => t,
+                                    };
+                                    frame_index - frame(start)
+                                });
+                                let pts = frame(raw.pts) + shift;
+                                raw.pts = timestamp(pts);
+                                raw.duration = timestamp(pts + 1) - raw.pts;
+                                // The first packets of each segment may have no DTS. Use the
+                                // probed reorder delay instead of shifting the missing sentinel.
+                                raw.dts = timestamp(match raw.dts {
+                                    AV_NOPTS_VALUE => {
+                                        frame_index - i64::from((*input.codecpar).video_delay)
+                                    }
+                                    t => frame(t) + shift,
+                                });
+                                frame_index += 1;
+                            } else {
+                                let input_base = (*input_video_stream).time_base;
+                                av_packet_rescale_ts(packet.get(), input_base, output_base);
 
-                            // Every file continues exactly where the previous one ended.
-                            // Its own start is not reliable: mp4 stores a non zero start
-                            // in an edit list with millisecond precision.
-                            let shift = *video_shift.get_or_insert_with(|| {
-                                let start = if (*input_video_stream).start_time == AV_NOPTS_VALUE {
-                                    (*packet.get()).pts
-                                } else {
-                                    av_rescale_q(
-                                        (*input_video_stream).start_time,
-                                        (*input_video_stream).time_base,
-                                        (*self.video_stream.st).time_base,
-                                    )
-                                };
-                                next_video_start - start
-                            });
-                            packet.get_mut().pts += shift;
-                            packet.get_mut().dts += shift;
+                                // MP4 stores a nonzero start in an edit list with
+                                // millisecond precision. Preserve B-frame reordering.
+                                let shift = *video_shift.get_or_insert_with(|| {
+                                    let start = match (*input_video_stream).start_time {
+                                        AV_NOPTS_VALUE => (*packet.get()).pts,
+                                        t => av_rescale_q(t, input_base, output_base),
+                                    };
+                                    next_video_start - start
+                                });
+                                packet.get_mut().pts += shift;
+                                if (*packet.get()).dts != AV_NOPTS_VALUE {
+                                    packet.get_mut().dts += shift;
+                                }
+                            }
                             file_video_end =
                                 file_video_end.max((*packet.get()).pts + (*packet.get()).duration);
 
-                            if let Some(last_mux_dts) = last_video_mux_dts.as_mut() {
-                                validate_non_monotous_dts(packet.get(), last_mux_dts, self.oc);
+                            if (*packet.get()).dts != AV_NOPTS_VALUE {
+                                if let Some(last_mux_dts) = last_video_mux_dts.as_mut() {
+                                    validate_non_monotous_dts(packet.get(), last_mux_dts, self.oc);
+                                }
+                                last_video_mux_dts = Some((*packet.get()).dts);
                             }
-                            last_video_mux_dts = Some((*packet.get()).dts);
 
                             let ret = av_interleaved_write_frame(self.oc, packet.get());
                             if ret < 0 {
@@ -443,9 +463,7 @@ impl Encoder {
                         }
                         AVMediaType::AVMEDIA_TYPE_AUDIO => {
                             // Handle audio packet if we have an audio stream
-                            if !input_audio_stream.is_null()
-                                && let Some(audio_stream) = self.audio_stream.as_ref()
-                            {
+                            if let Some(audio_stream) = self.audio_stream.as_ref() {
                                 packet.get_mut().stream_index = (*audio_stream.st).index;
 
                                 // Apply DTS validation for audio packets too
@@ -456,7 +474,7 @@ impl Encoder {
 
                                 av_packet_rescale_ts(
                                     packet.get(),
-                                    (*input_audio_stream).time_base,
+                                    (*input_stream).time_base,
                                     (*audio_stream.st).time_base,
                                 );
                                 let ret = av_interleaved_write_frame(self.oc, packet.get());
@@ -471,9 +489,7 @@ impl Encoder {
                                 }
                             }
                         }
-                        _ => {
-                            // Skip other types of packets
-                        }
+                        _ => av_packet_unref(packet.get()),
                     }
                 }
 
@@ -486,6 +502,38 @@ impl Encoder {
     }
 }
 
+/// [`concat_video_files_with_audio`] for the segments of a render. They have no audio of
+/// their own, so without an audio map the output gets no audio stream. An empty map, such as
+/// the one of silent scenes, still gives a silent track.
+#[doc(hidden)]
+pub unsafe fn concat_rendered_segments(
+    files: &[PathBuf],
+    output: &Path,
+    audio_map: Option<&ResolvedAudioMap<AudioTimelineSamples>>,
+    render_options: &RenderOptions,
+    ctx: &FFramesContext,
+    logger: &Arc<dyn super::fframes_logger::FFramesLogger>,
+) -> Result<(), RenderEncodingError> {
+    unsafe {
+        let audio_options = audio_map.map(|_| &render_options.audio_encoder_options);
+        let mut encoder = allocate_output(output, audio_options)?;
+        copy_segments(
+            &mut encoder,
+            files,
+            output,
+            ctx.time_base.fps as i32,
+            SegmentTiming::Rendered,
+        )?;
+        encoder.fill_audio_stream(
+            audio_map,
+            ctx,
+            render_options.output_frame_range(ctx.duration_in_frames),
+            render_options.audio_mix,
+            logger,
+        )
+    }
+}
+
 pub unsafe fn concat_video_files_with_audio(
     files: &[PathBuf],
     output: &Path,
@@ -495,30 +543,30 @@ pub unsafe fn concat_video_files_with_audio(
     logger: &Arc<dyn super::fframes_logger::FFramesLogger>,
 ) -> Result<(), RenderEncodingError> {
     unsafe {
-        let encoder = create_encoder_copy_from_file(&files[0], output, render_options)?;
-
-        encoder.fill_streams_from_files(files)?;
-
-        if encoder.audio_stream.is_some() {
-            encoder.fill_audio_stream(
-                audio_map,
-                ctx,
-                render_options.output_frame_range(ctx.duration_in_frames),
-                render_options.audio_mix,
-                logger,
-            )?;
-        }
-
-        Ok(())
+        let mut encoder = allocate_output(output, Some(&render_options.audio_encoder_options))?;
+        copy_segments(
+            &mut encoder,
+            files,
+            output,
+            ctx.time_base.fps as i32,
+            SegmentTiming::Source,
+        )?;
+        encoder.fill_audio_stream(
+            audio_map,
+            ctx,
+            render_options.output_frame_range(ctx.duration_in_frames),
+            render_options.audio_mix,
+            logger,
+        )
     }
 }
 
 #[cfg(all(test, feature = "h264"))]
 mod tests {
     use super::*;
-    use crate::renderer::encoder::EncoderOutput;
+    use crate::FFramesLoggerVariant;
+    use crate::renderer::encoder::{EncoderFrame, EncoderOutput};
     use crate::renderer::fframes_logger::make_logger;
-    use crate::{EncoderOptions, FFramesLoggerVariant};
 
     const FPS: i32 = 60;
     const SEGMENT_FRAMES: i64 = 7;
@@ -526,8 +574,7 @@ mod tests {
     fn read_packets(path: &Path) -> Vec<(i64, i64, i64, Vec<u8>)> {
         unsafe {
             let mut input = std::ptr::null_mut();
-            let stream =
-                open_file_stream(path, &mut input, AVMediaType::AVMEDIA_TYPE_VIDEO).unwrap();
+            let stream = open_video_stream(path, &mut input).unwrap();
             let mut packet = AvPacketAutoFree::new();
             let mut packets = Vec::new();
             while av_read_frame(input, packet.get()) >= 0 {
@@ -604,8 +651,9 @@ mod tests {
 
             let output = directory.join(format!("out-{codec_name}.mp4"));
             unsafe {
-                let encoder = create_encoder_copy_from_file(&files[0], &output, &options).unwrap();
-                let filename = CString::new(files[0].to_str().unwrap()).unwrap();
+                let mut encoder = allocate_output(&output, None).unwrap();
+                copy_segments(&mut encoder, &files, &output, FPS, SegmentTiming::Rendered).unwrap();
+                let filename = c_path(&files[0]).unwrap();
                 let mut input = std::ptr::null_mut();
                 assert_eq!(
                     avformat_open_input(
@@ -621,7 +669,6 @@ mod tests {
                     header_copy
                 );
                 avformat_close_input(&raw mut input);
-                encoder.fill_streams_from_files(&files).unwrap();
             }
 
             let packets = read_packets(&output);
@@ -640,5 +687,80 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn concat_copies_packets_only_from_the_first_video() {
+        use std::ptr::{null, null_mut};
+
+        let dir = std::env::temp_dir().join(format!("fframes-tracks-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&dir).unwrap();
+        let input = dir.join("two.mov");
+        let output = dir.join("one.mov");
+        let name = std::ffi::CString::new(input.to_str().unwrap()).unwrap();
+
+        // Two 4x2 RGB tracks with one distinct uncompressed picture each.
+        unsafe {
+            let mut oc = null_mut();
+            let status = avformat_alloc_output_context2(&raw mut oc, null(), null(), name.as_ptr());
+            assert_eq!(status, 0);
+            for den in [60_000, 30_000] {
+                let st = avformat_new_stream(oc, null());
+                assert!(!st.is_null());
+                (*st).time_base = AVRational { num: 1, den };
+                let codec = &mut *(*st).codecpar;
+                codec.codec_type = AVMediaType::AVMEDIA_TYPE_VIDEO;
+                codec.codec_id = AVCodecID::AV_CODEC_ID_RAWVIDEO;
+                codec.format = AVPixelFormat::AV_PIX_FMT_RGB24 as i32;
+                codec.width = 4;
+                codec.height = 2;
+            }
+            let status = avio_open(&raw mut (*oc).pb, name.as_ptr(), AVIO_FLAG_WRITE);
+            assert_eq!(status, 0);
+            assert!(avformat_write_header(oc, null_mut()) >= 0);
+            let mut packet = AvPacketAutoFree::new();
+            for (index, gray) in [32, 192].into_iter().enumerate() {
+                let p = packet.get_mut();
+                assert_eq!(av_new_packet(p, 24), 0);
+                std::ptr::write_bytes(p.data, gray, 24);
+                p.stream_index = index as i32;
+                p.flags = AV_PKT_FLAG_KEY;
+                p.pts = 0;
+                p.dts = 0;
+                p.duration = 1_000;
+                assert_eq!(av_interleaved_write_frame(oc, p), 0);
+            }
+            assert_eq!(av_write_trailer(oc), 0);
+            avio_closep(&raw mut (*oc).pb);
+            avformat_free_context(oc);
+        }
+
+        let ctx = FFramesContext {
+            mode: crate::FFramesMode::Renderer,
+            time_base: crate::TimeBase {
+                fps: FPS as usize,
+                sample_rate: 44100,
+            },
+            duration_in_frames: 1,
+            current_video_size: crate::VideoSize {
+                width: 4,
+                height: 2,
+            },
+            scenes: None,
+            media_source: None,
+            font_source: None,
+            abort_signal: None,
+        };
+        let logger = make_logger(FFramesLoggerVariant::Silent);
+        let options = RenderOptions::default();
+        unsafe {
+            concat_video_files_with_audio(&[input], &output, None, &options, &ctx, &logger)
+                .unwrap();
+        }
+        let packets = read_packets(&output);
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].2, 1); // 1,000 ticks at 60,000 ticks per second.
+        assert_eq!(packets[0].3, [32; 24]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,4 +1,4 @@
-use crate::usvgr::fontdb::{self, Family, Query, Weight};
+use crate::usvgr::fontdb;
 use crate::{FontFace, FontStretch, FontStyle};
 use parking_lot::RwLock;
 use std::collections::HashMap;
@@ -132,6 +132,7 @@ impl crate::FontFace<'_> for RendererFont {
 
 #[derive(Debug)]
 pub struct RendererFontSource {
+    layouts: OnceLock<crate::TextLayouts>,
     fontdb: fontdb::Database,
     faces: RwLock<HashMap<fontdb::ID, Arc<LoadedFace>>>,
 }
@@ -140,8 +141,17 @@ impl RendererFontSource {
     pub(crate) fn new() -> Self {
         Self {
             fontdb: fontdb::Database::new(),
+            layouts: OnceLock::new(),
             faces: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub(super) fn from_media<'a>(media: Option<&'a dyn crate::MediaProvider<'a>>) -> Self {
+        let mut source = Self::new();
+        if let Some(media) = media {
+            media.populate_font_source(&mut source);
+        }
+        source
     }
 
     pub fn as_db_ref(&self) -> &fontdb::Database {
@@ -150,11 +160,13 @@ impl RendererFontSource {
 
     /// Read the fonts from the folder
     pub fn read_folder(&mut self, path: impl AsRef<Path>) {
+        self.layouts.take();
         self.fontdb.load_fonts_dir(path);
     }
 
     /// Loads the fonts installed on the system (see `RenderOptions::load_system_fonts`).
     pub fn load_system_fonts(&mut self) {
+        self.layouts.take();
         self.fontdb.load_system_fonts();
     }
 
@@ -177,6 +189,10 @@ impl RendererFontSource {
 }
 
 impl<'a> crate::FontSource<'a> for RendererFontSource {
+    fn text_layouts(&self) -> Option<(&fontdb::Database, &crate::TextLayouts)> {
+        Some((&self.fontdb, self.layouts.get_or_init(Default::default)))
+    }
+
     fn resolve_font(
         &'a self,
         font_name: &str,
@@ -184,31 +200,18 @@ impl<'a> crate::FontSource<'a> for RendererFontSource {
         font_style: FontStyle,
         font_stretch: FontStretch,
     ) -> Option<Box<dyn FontFace<'a> + 'a>> {
-        let font_id = self.fontdb.query(&Query {
-            families: &[Family::Name(font_name)],
-            weight: Weight(font_weight),
-            style: match font_style {
-                FontStyle::Normal => fontdb::Style::Normal,
-                FontStyle::Italic => fontdb::Style::Italic,
-                FontStyle::Oblique => fontdb::Style::Oblique,
-            },
-            stretch: match font_stretch {
-                FontStretch::ExtraCondensed => fontdb::Stretch::ExtraCondensed,
-                FontStretch::UltraCondensed => fontdb::Stretch::UltraCondensed,
-                FontStretch::Condensed => fontdb::Stretch::Condensed,
-                FontStretch::SemiCondensed => fontdb::Stretch::SemiCondensed,
-                FontStretch::Normal => fontdb::Stretch::Normal,
-                FontStretch::SemiExpanded => fontdb::Stretch::SemiExpanded,
-                FontStretch::Expanded => fontdb::Stretch::Expanded,
-                FontStretch::ExtraExpanded => fontdb::Stretch::ExtraExpanded,
-                FontStretch::UltraExpanded => fontdb::Stretch::UltraExpanded,
-            },
-        })?;
-
+        let font_id = crate::query_font(
+            &self.fontdb,
+            font_name,
+            font_weight,
+            font_style,
+            font_stretch,
+        )?;
         Some(Box::new(RendererFont(self.load_face(font_id)?)))
     }
 
     fn add_font(&mut self, _filename: String, font_data: Arc<dyn AsRef<[u8]> + Sync + Send>) {
+        self.layouts.take();
         self.fontdb
             .load_font_source(fontdb::Source::Binary(font_data));
     }
@@ -317,7 +320,10 @@ mod tests {
     fn font_file_data_gives_the_bytes_of_the_file() {
         let data = font_file_data(Path::new(DM_SANS_PATH)).expect("DM Sans test font exists");
         let read = std::fs::read(DM_SANS_PATH).expect("DM Sans test font exists");
-        assert!(data.as_ref().as_ref() == read.as_slice());
+        assert!(
+            data.as_ref().as_ref() == read.as_slice(),
+            "font bytes differ"
+        );
 
         // An empty file cannot be mapped. It is still not an error to open one.
         let empty = std::env::temp_dir().join(format!("fframes-empty-{}.ttf", std::process::id()));

@@ -194,7 +194,7 @@ impl<'a> From<About<'a>> for Svgr<'a> {
 }
 
 #[cfg(all(feature = "compile-time-svgtree", not(target_arch = "wasm32")))]
-pub(crate) use resolve::{place_pins, prepare_pins};
+pub(crate) use resolve::{has_pins, place_pins, prepare_pins};
 
 /// What a pinned or [`About`] element in a converted frame relates to, for
 /// `inspect --overlaps`.
@@ -385,6 +385,24 @@ mod resolve {
         abs_transform: usvgr::Transform,
     }
 
+    fn wrapper_id(node: &NestedNodeData<'_>) -> Option<usize> {
+        if node.kind != (NestedNodeKind::Element { tag_name: EId::G }) {
+            return None;
+        }
+        node.attrs.iter().position(|a| {
+            a.name == AId::Id
+                && matches!(&a.value, SvgAttributeValue::StringStorage(s) if is_wrapper(s))
+        })
+    }
+
+    pub(crate) fn has_pins(nodes: &[Option<NestedNodeData<'_>>]) -> bool {
+        PINS_USED.load(Ordering::Relaxed)
+            && nodes.iter().flatten().any(|node| {
+                node.static_hash.is_none()
+                    && (wrapper_id(node).is_some() || has_pins(&node.children))
+            })
+    }
+
     fn each_pin(
         nodes: &mut [Option<NestedNodeData<'_>>],
         f: &mut impl FnMut(&mut NestedNodeData<'_>, usize),
@@ -394,12 +412,7 @@ mod resolve {
             if node.static_hash.is_some() {
                 continue;
             }
-            if node.kind == (NestedNodeKind::Element { tag_name: EId::G })
-                && let Some(id_idx) = node.attrs.iter().position(|a| {
-                    a.name == AId::Id
-                        && matches!(&a.value, SvgAttributeValue::StringStorage(s) if is_wrapper(s))
-                })
-            {
+            if let Some(id_idx) = wrapper_id(node) {
                 f(node, id_idx);
             }
             each_pin(&mut node.children, f);

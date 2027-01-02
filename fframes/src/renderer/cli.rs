@@ -24,8 +24,9 @@ use super::{
 };
 use crate::bounds::{Bounds, FrameBounds};
 use crate::diagnostics::Severity;
+use crate::ffmpeg_sys_fframes::AVCodecID::{AV_CODEC_ID_H264, AV_CODEC_ID_HEVC};
 use crate::overlaps::{ElementCheck, OverlapOptions, Zone};
-use crate::{AudioMixer, AudioTimelineSamples, AudioTimelineUnit, RenderOptions, Video};
+use crate::{AudioMixer, FFramesRendererRuntime, RenderOptions, Video};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -36,10 +37,15 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 pub use clap;
+mod fonts;
+mod params;
+mod text_overlap;
+pub use crate::params::ArgExt;
 
 const TIME_SPECS: &str = "\
 TIME SPECS (for --at, ranges and positional times):
   120, 120f        frame 120               3.2s, 500ms, 1:05.5   a timestamp
+  00:00:12:26      review timecode (hh:mm:ss:ff, frame within the second)
   50%              half of the video       start, end            first / last frame
   Intro            first frame of a scene (case-insensitive)   #3   scene index 3
   Intro[1]         second scene of type Intro
@@ -96,9 +102,7 @@ impl<A: Args> Cli<A> {
     /// Parses the command line and sets the log up from `-v` and `--json`, so what the
     /// application does before `run` (reading media, creating a GPU context) logs with them.
     pub fn parse() -> Self {
-        let cli = <Self as Parser>::parse();
-        cli.init_log();
-        cli
+        params::parse()
     }
 
     fn init_log(&self) {
@@ -111,6 +115,8 @@ impl<A: Args> Cli<A> {
 
 /// Parses the command line with application specific flags `A` (available as `.app`). Needed
 /// only when the video is built from those flags; pass the result to `Runner::args`.
+/// Run `--params --json` to list scalar application flags and `--set name=value` to override
+/// one. See [`ArgExt`] for sliders and color pickers. Load presets with `--params-json FILE`.
 pub fn parse<A: Args>() -> Cli<A> {
     Cli::<A>::parse()
 }
@@ -129,7 +135,16 @@ pub enum Command {
     Svg(SvgArgs),
     /// Scenes, duration and audio tracks.
     Timeline,
+    /// List the font faces available to this video without rendering any frames.
+    ///
+    /// Includes embedded and runtime media fonts plus system fonts when enabled.
+    /// Weights are nominal. The list is independent of `--renderer`. Use `inspect`
+    /// to check frames for missing fonts and glyphs. With `-v`, system font
+    /// warnings can include local file paths on stderr.
+    Fonts,
     /// Check frames for missing media and fonts, clipped text and panics without rendering.
+    ///
+    /// The optional --text-overlap and --pops checks also render pixels.
     Inspect(InspectArgs),
     /// Render, measure and query the audio mix.
     #[command(subcommand)]
@@ -165,6 +180,7 @@ pub struct RenderArgs {
     /// Only render this range, e.g. `Intro`, `10s..20s`.
     pub range: Option<String>,
     /// Output file, `out.mp4` unless the video sets another default.
+    /// Use a new `.gif` path for a silent loop of up to 10 seconds, sampled at up to 30 FPS.
     #[arg(short, long)]
     pub output: Option<PathBuf>,
     /// Fast low quality preview: half resolution (unless --scale) and fastest encoder preset.
@@ -194,7 +210,8 @@ pub struct FrameArgs {
     /// wide (at most 8).
     #[arg(long)]
     pub zoom: Option<f64>,
-    /// Outline every element that has an `id` and label it with its id (listed in --json).
+    /// Outline and label elements with an `id`. Boxes in `--json` use unscaled video pixels,
+    /// including when `--crop` or `--zoom` is set.
     #[arg(long)]
     pub ids: bool,
     /// Draw the facts of `inspect --overlaps`: overlaps (red), zones (amber), pinned, `about`
@@ -268,6 +285,10 @@ pub struct InspectArgs {
     /// Check every single frame.
     #[arg(long)]
     pub all_frames: bool,
+    /// Check every frame and warn when two different opaque text labels overlap in place
+    /// for at least 0.2 seconds. Tests CPU-rendered glyphs in unscaled video pixels.
+    #[arg(long, conflicts_with = "every")]
+    pub text_overlap: bool,
     /// Report frames entirely off canvas and other informational findings too.
     #[arg(long)]
     pub info: bool,
@@ -376,7 +397,6 @@ fn check_render_size<V: Video>(scale: f64) -> CliResult<()> {
     Ok(())
 }
 
-/// The pixels of `region` (video pixels) in a frame rendered at any scale.
 /// The file name of a time spec: `Intro@1.5s` -> `intro_1.5s`.
 fn file_name(spec: &str) -> String {
     let name: String = spec
@@ -390,21 +410,23 @@ fn file_name(spec: &str) -> String {
     name.trim_matches('_').to_owned()
 }
 
+/// Map video pixels to the raster. Each dimension is rounded to an even size separately.
 fn crop_frame<V: Video>(frame: &RgbaFrame, region: Region) -> RgbaFrame {
-    let scale = f64::from(frame.width) / V::WIDTH as f64;
+    let sx = f64::from(frame.width) / V::WIDTH as f64;
+    let sy = f64::from(frame.height) / V::HEIGHT as f64;
     let width = region.width + region.x.min(0.);
     let height = region.height + region.y.min(0.);
     frame.crop(
-        (region.x * scale).round().max(0.) as u32,
-        (region.y * scale).round().max(0.) as u32,
-        (width * scale).round().max(1.) as u32,
-        (height * scale).round().max(1.) as u32,
+        (region.x * sx).round().max(0.) as u32,
+        (region.y * sy).round().max(0.) as u32,
+        (width * sx).round().max(1.) as u32,
+        (height * sy).round().max(1.) as u32,
     )
 }
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum AudioCommand {
-    /// Mix the audio (or a range of it) to a stereo WAV file.
+    /// Mix the audio (or a range of it) to a stereo WAV file (RF64 above 4 GiB).
     Render {
         range: Option<String>,
         #[arg(short, long, default_value = "audio.wav")]
@@ -591,8 +613,8 @@ impl<'r, 'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend, A: Arg
     /// Parses the command line (unless `args` was given) and runs the command.
     pub fn run(mut self) -> ExitCode {
         let args = self.args.get_or_insert_with(Cli::<A>::parse);
-        if matches!(args.command, Some(Command::Preview(_))) {
-            // The player opens its own window backend.
+        if matches!(args.command, Some(Command::Preview(_) | Command::Fonts)) {
+            // The player opens its own window backend. Listing fonts needs no backend.
             return self.execute();
         }
         let renderer = args
@@ -610,9 +632,10 @@ impl<'r, 'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend, A: Arg
         };
         match renderer {
             None => runner.execute(),
-            Some(Renderer::Cpu) => runner
-                .backend(crate::cpu::CpuRenderingBackend::default())
-                .execute(),
+            Some(Renderer::Cpu) => {
+                let cpu = runner.backend.cpu_backend();
+                runner.backend(cpu).execute()
+            }
             Some(renderer) => self.renderers.run(renderer, runner),
         }
     }
@@ -654,6 +677,10 @@ impl<'r, 'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend, A: Arg
                 drop(backend);
                 preview(video, &options, player, args)
             }
+            Command::Fonts => {
+                fonts::print(json, cli.verbose > 0, &options);
+                Ok(ExitCode::SUCCESS)
+            }
             command => {
                 let mut frame_renderer = backend.frame_renderer();
                 let mut fallback;
@@ -679,7 +706,7 @@ impl<'r, 'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend, A: Arg
                             inspect(json, &mut previewer, frame_renderer, args)
                         }
                         Command::Audio(args) => audio(json, &previewer, args),
-                        Command::Preview(_) | Command::Render(_) => unreachable!(),
+                        Command::Preview(_) | Command::Render(_) | Command::Fonts => unreachable!(),
                     })
             }
         };
@@ -725,26 +752,10 @@ fn preview<'a, 'media: 'a, V: Video>(
             window use `strip`, `frame` or `render --draft`."
             .to_owned());
     };
-    let start_frame = {
-        let time_base = crate::TimeBase {
-            fps: V::FPS,
-            sample_rate: options.audio_encoder_options.sample_rate,
-        };
-        let timeline = crate::FFramesRendererRuntime::resolve_video_timeline(
-            time_base,
-            video,
-            &video.define_scenes(),
-            options.media,
-        )
-        .map_err(err)?;
-        crate::TimelineIndex::new(
-            V::FPS,
-            timeline.duration_in_frames,
-            timeline.scenes.as_ref(),
-        )
-        .resolve_frame(&args.at)
+    let start_frame = FFramesRendererRuntime::timeline_index(video, options, V::FPS)
         .map_err(err)?
-    };
+        .resolve_frame(&args.at)
+        .map_err(err)?;
     let request = super::PreviewRequest {
         start_frame,
         autoplay: !args.paused,
@@ -845,7 +856,8 @@ fn ensure_parent(path: &Path) -> CliResult<()> {
 
 #[derive(Serialize)]
 struct RenderResult {
-    output: PathBuf,
+    /// With replacement characters if the path is not UTF-8, which JSON can not store.
+    output: String,
     frames: std::ops::Range<usize>,
     start_seconds: f32,
     end_seconds: f32,
@@ -889,9 +901,8 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
     backend: B,
 ) -> CliResult {
     let started = Instant::now();
-    let previewer = Previewer::new(video, &options).map_err(err)?;
-    let timeline = previewer.timeline().clone();
-    drop(previewer);
+    let fps = options.fps(V::FPS).map_err(err)?;
+    let timeline = FFramesRendererRuntime::timeline_index(video, &options, fps).map_err(err)?;
 
     let range = match &args.range {
         Some(spec) => timeline.resolve_range(spec).map_err(err)?,
@@ -904,13 +915,25 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
             options.scale_resolution = 0.5;
         }
         let encoder = options.video_encoder_options.preferred_encoder;
-        if matches!(encoder, None | Some("libx264" | "libx265")) {
+        if matches!(encoder, None | Some("libx264" | "libx265"))
+            && matches!(
+                options.video_encoder_options.codec,
+                None | Some(AV_CODEC_ID_H264 | AV_CODEC_ID_HEVC)
+            )
+        {
             options.video_encoder_options.codec_params =
                 Some(&[("preset", "ultrafast"), ("crf", "30")]);
         }
     }
 
     let output = args.output.unwrap_or_else(|| PathBuf::from("out.mp4"));
+    if args.cache.is_some()
+        && output
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("gif"))
+    {
+        return Err("--cache applies to video renders. Export the GIF without --cache.".into());
+    }
     ensure_parent(&output)?;
     let manifest_path = super::render_cache_manifest_path(&output);
     if args.cache.is_some() {
@@ -931,7 +954,7 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
 
     let size = crate::VideoSize::new_scaled(V::WIDTH, V::HEIGHT, options.scale_resolution);
     let result = RenderResult {
-        output,
+        output: output.display().to_string(),
         start_seconds: timeline.frame_to_seconds(range.start),
         end_seconds: timeline.frame_to_seconds(range.end),
         frames: range,
@@ -943,7 +966,7 @@ fn render<'a, 'media: 'a, V: Video + Send + Sync, B: FFramesRenderBackend>(
     print(json, &result, || {
         format!(
             "{} frames {}..{} ({:.2}s..{:.2}s) {}x{} in {:.1}s",
-            result.output.display(),
+            result.output,
             result.frames.start,
             result.frames.end,
             result.start_seconds,
@@ -1055,7 +1078,11 @@ fn frame<'a, 'm: 'a, V: Video>(
     for ((spec, frame), (mut pixels, report, marks)) in specs.into_iter().zip(rendered) {
         let elements = if args.ids {
             let tree = previewer.svg_tree(frame).map_err(err)?;
-            let mut elements = element_labels::labelled_elements(&tree);
+            // Crops and reported boxes use unscaled video pixels, even when
+            // the SVG takes its width and height from ctx.current_video_size.
+            let size = crate::usvgr::Size::from_wh(V::WIDTH as f32, V::HEIGHT as f32)
+                .ok_or("video dimensions must be positive")?;
+            let mut elements = element_labels::labelled_elements_in(&tree, size);
             if let Some(crop) = args.crop {
                 elements.retain(|e| {
                     f64::from(e.x) < crop.x + crop.width
@@ -1064,9 +1091,9 @@ fn frame<'a, 'm: 'a, V: Video>(
                         && f64::from(e.y + e.height) > crop.y
                 });
             }
-            pixels = element_labels::draw_labels(
+            pixels = element_labels::draw_labels_in(
                 &pixels,
-                &tree,
+                size,
                 &elements,
                 previewer.font_db(),
                 previewer.options().default_font,
@@ -1613,7 +1640,7 @@ fn inspect<'a, 'm: 'a, V: Video>(
 ) -> CliResult {
     let timeline = previewer.timeline().clone();
     let range = timeline.resolve_range(&args.range).map_err(err)?;
-    let step = if args.all_frames {
+    let step = if args.all_frames || args.text_overlap {
         1
     } else {
         // `every` is a duration: resolve it as an offset from the start.
@@ -1638,22 +1665,41 @@ fn inspect<'a, 'm: 'a, V: Video>(
 
     let overlaps = args.overlaps || !args.zone.is_empty() || !args.check_overlap.is_empty();
     let mut grouped = Findings::new(overlaps, args.info);
-    let record = |report: FrameReport| {
-        grouped.add(report);
-        Ok(())
-    };
-    if overlaps {
-        let options = OverlapOptions {
-            zones: args.zone,
-            elements: args.check_overlap,
-        };
+    let options = overlaps.then(|| OverlapOptions {
+        zones: args.zone,
+        elements: args.check_overlap,
+    });
+    let mut sustained = text_overlap::Overlaps::default();
+    if args.text_overlap {
         previewer
-            .inspect_each_with_overlaps(&frames, &options, record)
+            .inspect_each_with(
+                &frames,
+                options.as_ref(),
+                |tree| text_overlap::scan(&tree, V::WIDTH as u32, V::HEIGHT as u32),
+                |report, hits| {
+                    sustained.check(&timeline, &report, hits.unwrap_or_default());
+                    grouped.add(report);
+                    Ok(())
+                },
+            )
+            .map_err(err)?;
+    } else if let Some(options) = &options {
+        previewer
+            .inspect_each_with_overlaps(&frames, options, |report| {
+                grouped.add(report);
+                Ok(())
+            })
             .map_err(err)?;
     } else {
-        previewer.inspect_each(&frames, record).map_err(err)?;
+        previewer
+            .inspect_each(&frames, |report| {
+                grouped.add(report);
+                Ok(())
+            })
+            .map_err(err)?;
     }
     let mut findings = grouped.list;
+    findings.extend(sustained.findings);
     let pop_scanned_frames = if args.pops {
         findings.extend(scan_pops(json, previewer, renderer, range.clone())?);
         Some(range.len())
@@ -1744,19 +1790,15 @@ fn mixer_for<'a, 'm: 'a, V: Video>(
     range: std::ops::Range<usize>,
 ) -> (AudioMixer<'m>, std::ops::Range<usize>) {
     let options = previewer.options();
-    let time_base = crate::TimeBase {
-        fps: previewer.timeline().fps,
-        sample_rate: options.audio_encoder_options.sample_rate,
-    };
-    let samples = AudioTimelineSamples::from_frames(range.start, &time_base).as_usize()
-        ..AudioTimelineSamples::from_frames(range.end, &time_base).as_usize();
-    let total =
-        AudioTimelineSamples::from_frames(previewer.timeline().duration_in_frames, &time_base)
-            .as_usize();
+    let timeline = previewer.timeline();
+    let sample_rate = options.audio_encoder_options.sample_rate;
+    let sample_at = |frame| timeline.frame_start_sample(frame, sample_rate);
+    let samples = sample_at(range.start)..sample_at(range.end);
+    let total = sample_at(timeline.duration_in_frames);
     let mixer = AudioMixer::new(
         previewer.resolved_timeline().audio_map.as_ref(),
         previewer.media(),
-        time_base.sample_rate,
+        sample_rate,
         samples.clone(),
         total,
         options.audio_mix,
@@ -1783,13 +1825,9 @@ fn audio<'a, 'm: 'a, V: Video>(
             float,
         } => {
             let (mut mixer, samples) = mixer_for(previewer, resolve(&range)?);
-            let (left, right) = mixer.render_all();
             ensure_parent(&output)?;
-            std::fs::write(
-                &output,
-                crate::encode_wav(&left, &right, sample_rate, float),
-            )
-            .map_err(err)?;
+            let file = std::fs::File::create(&output).map_err(err)?;
+            mixer.write_wav(file, float).map_err(err)?;
             print(
                 json,
                 &serde_json::json!({
@@ -1820,7 +1858,8 @@ fn audio<'a, 'm: 'a, V: Video>(
             let (mut mixer, samples) = mixer_for(previewer, frames.clone());
             let (left, right) = mixer.render_all();
             let to_samples = |frame: usize| {
-                ((frame as f64 / timeline.fps as f64 * sample_rate as f64).round() as usize)
+                timeline
+                    .frame_start_sample(frame, sample_rate)
                     .clamp(samples.start, samples.end)
                     - samples.start
             };
@@ -1878,16 +1917,18 @@ fn audio<'a, 'm: 'a, V: Video>(
             );
         }
         AudioCommand::At { at } => {
-            let (mixer, _) = mixer_for(previewer, timeline.full_range());
+            let (mixer, samples) = mixer_for(previewer, timeline.full_range());
             let mut results = Vec::new();
-            for (spec, frame) in resolve_frames(previewer, &at)? {
-                let sample =
-                    (frame as f64 / timeline.fps as f64 * sample_rate as f64).round() as usize;
+            for spec in at.iter().flat_map(|spec| spec.split_whitespace()) {
+                let (frame, seconds) = timeline
+                    .resolve_audio_time(spec, sample_rate)
+                    .map_err(err)?;
+                let sample = (seconds * sample_rate as f64).round() as usize;
                 results.push(AudioAt {
-                    spec,
+                    spec: spec.to_owned(),
                     frame,
-                    seconds: frame as f64 / timeline.fps as f64,
-                    tracks: mixer.active_tracks_at(sample),
+                    seconds,
+                    tracks: mixer.active_tracks_at(sample.min(samples.end.saturating_sub(1))),
                 });
             }
             print(json, &results, || {
@@ -1967,6 +2008,23 @@ fn audio_report_text(
     text
 }
 
+/// Lowest and highest sample of both channels per column. Their average would hide
+/// opposite-polarity audio.
+fn waveform_columns(left: &[f32], right: &[f32], width: usize) -> impl Iterator<Item = (f32, f32)> {
+    let len = left.len();
+    (0..width).map(move |x| {
+        let from = x * len / width;
+        // With fewer samples than columns, a sample fills several columns.
+        let to = ((x + 1) * len / width).max(from + 1).min(len);
+        let (mut lo, mut hi) = (0f32, 0f32);
+        for i in from..to {
+            lo = lo.min(left[i]).min(right[i]);
+            hi = hi.max(left[i]).max(right[i]);
+        }
+        (lo, hi)
+    })
+}
+
 /// Waveform (min/max per column), momentary loudness, scene starts and cue starts.
 fn waveform_image<'a, 'm: 'a, V: Video>(
     left: &[f32],
@@ -1981,18 +2039,9 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
     let (top, wave_h) = (28usize, 300usize);
     let duration = left.len().max(1) as f64 / sample_rate as f64;
     let x_of = |seconds: f64| seconds / duration * width as f64;
-    let per_column = (left.len() / width).max(1);
 
     let mut wave = String::new();
-    for x in 0..width {
-        let from = (x * per_column).min(left.len());
-        let to = ((x + 1) * per_column).min(left.len());
-        let (mut lo, mut hi) = (0f32, 0f32);
-        for i in from..to {
-            let v = f32::midpoint(left[i], right[i]);
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
+    for (x, (lo, hi)) in waveform_columns(left, right, width).enumerate() {
         let mid = top as f32 + wave_h as f32 / 2.;
         let scale = wave_h as f32 / 2.;
         let _ = write!(
@@ -2028,7 +2077,7 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
             top + wave_h,
             x + 3.,
             top - 8,
-            name.replace('&', "&amp;").replace('<', "&lt;")
+            sheet::escape_xml(name)
         );
     }
     for (_, seconds) in cues.iter().filter(|(_, s)| *s >= 0. && *s <= duration) {
@@ -2056,9 +2105,8 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
         t += tick;
     }
 
-    let family = previewer.options().default_font;
     let svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" font-family="'{family}', sans-serif">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}">
 <rect width="100%" height="100%" fill="#18181b"/>
 <path d="M0 {mid}H{width}" stroke="#3f3f46"/>
 <path d="{wave}" stroke="#38bdf8" stroke-width="1"/>
@@ -2070,9 +2118,8 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
         legend = height - 30,
     );
 
-    let tree =
-        crate::usvgr::Tree::from_str(&svg, &crate::usvgr::Options::default(), previewer.font_db())
-            .map_err(err)?;
+    let tree = sheet::label_tree(&svg, previewer.font_db(), previewer.options().default_font)
+        .map_err(err)?;
     CpuFrameRenderer::new(0)
         .render_tree(&tree, crate::Color::BLACK, width as u32, height as u32)
         .map_err(err)
@@ -2081,6 +2128,25 @@ fn waveform_image<'a, 'm: 'a, V: Video>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn waveform_keeps_late_peaks_aligned_with_cues() {
+        // Two frames at 30 fps and 44.1 kHz. The 50 ms cue is at 75% of the image.
+        let mut samples = vec![0.; 2940];
+        samples[2205] = 0.5;
+        samples[2939] = -0.75;
+        let peaks: Vec<_> = waveform_columns(&samples, &samples, 1600)
+            .enumerate()
+            .filter(|(_, peak)| *peak != (0., 0.))
+            .collect();
+        assert_eq!(peaks, [(1200, (0., 0.5)), (1599, (-0.75, 0.))]);
+    }
+
+    #[test]
+    fn waveform_shows_both_channels_even_in_short_ranges() {
+        let columns: Vec<_> = waveform_columns(&[0.5, 0.], &[-0.5, 0.75], 4).collect();
+        assert_eq!(columns, [(-0.5, 0.5), (-0.5, 0.5), (0., 0.75), (0., 0.75)]);
+    }
 
     #[test]
     fn file_names_are_safe() {

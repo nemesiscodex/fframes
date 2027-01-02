@@ -84,14 +84,18 @@
 //! - `captions`: [`captions`], per-word SVG rendering over the media subtitles API.
 //! - `compile-time-svgtree`: [`svgr!`] builds the SVG tree at compile time and hashes static
 //!   subtrees. Required by the Skia backend and by [`Shader`].
-//! - `exif`: EXIF orientation of loaded images.
+//! - `exif`: EXIF fields of loaded images, see `ImageData::get_exif_data`.
 //! - `3d`: [`three_d`], 3D scenes with the building blocks of three.js, rendered into an
 //!   `<image>` of the frame. Runs on the CPU, also in the editor.
 //! - `wgpu`: `wgpu_layer` puts textures rendered with wgpu into frames, and the Skia
-//!   Vulkan backend draws them without a readback. With `3d`, the 3D renders on the GPU.
+//!   Vulkan backend draws them without a readback. With `3d`, this also enables GPU
+//!   rasterization and compute path tracing.
+//! - `ray-query` enables `3d`, `wgpu` and experimental Metal and Vulkan ray queries.
+//!   Select `three_d::TraceBackend::RayQuery` on the path tracer to use them.
 //! - Codecs `h264`, `h265`, `aac`, `mp3lame`, `opus`, `vpx`: compile the library into the static
 //!   `FFmpeg` build. Some of them need `libav-agree-gpl`, `libav-agree-nonfree` or
 //!   `libav-agree-version3`, which state that you accept the corresponding `FFmpeg` license terms.
+//!   `vpx` also reads the transparency of VP8 and VP9 `WebM` clips; without it they are opaque.
 //! - Hardware acceleration `videotoolbox`, `audiotoolbox`, `vaapi`, `nvidia`, `qsv`, `vulkan`,
 //!   `mediacodec`: enable the platform encoders and decoders in `FFmpeg`.
 //!   With `vulkan` and the Skia Vulkan backend (`vulkan-video`), decoded video frames stay on the
@@ -113,23 +117,31 @@ mod audio_effects;
 mod audio_map;
 mod audio_mix;
 mod audio_window_functions;
+mod camera_2d;
 mod clip;
 mod color;
 mod duration;
 mod fframes_context;
 mod font_data;
 mod frame;
+mod frame_sequence;
+mod line_break;
 #[cfg(feature = "lottie")]
 mod lottie;
 mod media_provider;
 mod named_range;
+#[cfg(feature = "params")]
+pub mod params;
 mod pin;
 mod scenes;
 mod shader;
+mod stagger;
 mod svgr;
 #[cfg(not(target_arch = "wasm32"))]
 mod svgr_image;
+mod svgr_motion_blur;
 mod text;
+mod text_motion;
 mod time_base;
 mod time_spec;
 mod video;
@@ -160,12 +172,14 @@ pub use audio_effects::*;
 pub use audio_map::*;
 pub use audio_mix::*;
 pub use audio_window_functions::*;
+pub use camera_2d::*;
 pub use clip::*;
 pub use color::*;
 pub use duration::*;
 pub use fframes_context::*;
 pub use font_data::*;
 pub use frame::*;
+pub use frame_sequence::*;
 #[cfg(feature = "lottie")]
 pub use lottie::*;
 #[cfg(all(feature = "wgpu", not(target_arch = "wasm32")))]
@@ -177,12 +191,14 @@ pub use named_range::*;
 pub use pin::*;
 pub use scenes::*;
 pub use shader::*;
+pub use stagger::*;
 pub use svgr::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use svgr_image::*;
 pub use svgr_macro::*;
 pub use text::*;
-pub use time_base::TimeBase;
+pub use text_motion::*;
+pub use time_base::{FrameRate, TimeBase};
 pub use time_spec::*;
 pub use transform::*;
 pub use video::*;

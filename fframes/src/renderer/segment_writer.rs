@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -8,9 +9,22 @@ use super::FFramesLogger;
 use super::concatenator::AvPacketAutoFree;
 use super::encoder::{Encoder, EncoderOutput};
 use super::frame_export::{EncoderInput, RgbaFrameConverter, VideoEncoderInfo, VideoFrame};
+use super::get_thread_count;
 use super::renderer_error::{RenderEncodingError, RenderEncodingResult};
-use super::scheduler::FrameClaim;
+use super::scheduler::{FrameClaim, FrameScheduler};
 use crate::RenderOptions;
+use crate::ffmpeg_sys_fframes::AVPixelFormat;
+
+/// How many columns of tiles libvpx splits a VP9 frame into: a power of two up to 64, and
+/// every tile is at least 256 pixels wide.
+fn vp9_tile_columns(width: i32) -> usize {
+    let tiles = (width.max(1) as usize).next_multiple_of(64) / 256;
+    1 << tiles.clamp(1, 64).ilog2()
+}
+
+fn segment_threads(threads: usize, segments: usize, tile_columns: usize) -> i32 {
+    (threads / segments.max(1)).clamp(1, tile_columns) as i32
+}
 
 struct Segment {
     encoder: Encoder,
@@ -38,7 +52,12 @@ impl Segment {
 
 type SegmentSlot = Arc<Mutex<Option<Segment>>>;
 
-/// The hardware encoders of a render that are open at once.
+enum SegmentOutput {
+    Complete(PathBuf),
+    Incomplete { end: usize, packets: i64 },
+}
+
+/// Encoder slots held by segments. Software encoders can have a fixed limit.
 ///
 /// A hardware encoder is a session on a device the whole system shares, and the device
 /// refuses a session above its limit: `VideoToolbox` on Apple silicon has 32 for all
@@ -50,18 +69,18 @@ type SegmentSlot = Arc<Mutex<Option<Segment>>>;
 /// are opened at once than were open at that moment. The limit goes up by one again after
 /// as many segments finished as it allows at once, because other programs release their
 /// sessions too.
-/// What a segment does with its session of the device.
+/// Whether an admitted segment can start producing frames.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Session {
     /// A thread opens the encoder of the segment.
     Opening,
-    /// The segment has its encoder.
+    /// The segment can produce frames. Software encoders open on first submission.
     Open,
 }
 
 #[derive(Default)]
 struct Encoders {
-    /// The segments that take a session of the device, by their first frame.
+    /// The segments holding an encoder slot, by their first frame.
     sessions: HashMap<usize, Session>,
     /// An encoder of this render opened, so its options are valid.
     opened_once: bool,
@@ -72,8 +91,10 @@ struct Encoders {
 }
 
 impl Encoders {
-    fn has_room(&self) -> bool {
-        self.limit.is_none_or(|limit| self.sessions.len() < limit)
+    fn has_room(&self, software_limit: Option<usize>) -> bool {
+        self.limit
+            .or(software_limit)
+            .is_none_or(|limit| self.sessions.len() < limit)
     }
 
     /// The device refused an encoder while `others` were open or opening.
@@ -115,8 +136,13 @@ pub struct SegmentWriter<'a, 'o, 'm> {
     input: EncoderInput,
     /// The encoder is a session on a shared device, see [`Encoders`].
     is_hardware_encoder: bool,
+    /// The tile columns of VP9, which encode in parallel. 1 for other encoders.
+    tile_columns: usize,
+    /// Segments that encode at once and all segments, see [`Self::with_scheduler`].
+    segments: Option<(usize, usize)>,
+    software_limit: Option<usize>,
     open: Mutex<HashMap<usize, SegmentSlot>>,
-    finished: Mutex<Vec<(usize, PathBuf)>>,
+    finished: Mutex<BTreeMap<usize, SegmentOutput>>,
     encoders: Mutex<Encoders>,
     encoder_released: Condvar,
 }
@@ -140,15 +166,55 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
             logger,
             input: EncoderInput::for_options(&render_options.video_encoder_options),
             is_hardware_encoder: false,
+            tile_columns: 1,
+            segments: None,
+            software_limit: None,
             open: Mutex::new(HashMap::new()),
-            finished: Mutex::new(Vec::new()),
+            finished: Mutex::default(),
             encoders: Mutex::new(Encoders::default()),
             encoder_released: Condvar::new(),
         };
-        writer.is_hardware_encoder = writer
-            .encoder_info()
-            .is_ok_and(|encoder| encoder.is_hardware());
+        if let Ok(encoder) = writer.encoder_info() {
+            writer.is_hardware_encoder = encoder.is_hardware();
+            if encoder.name() == "libvpx-vp9" {
+                writer.tile_columns = vp9_tile_columns(width);
+            }
+        }
         writer
+    }
+
+    /// Lets the segments of `scheduler` share the threads of the machine.
+    #[must_use]
+    pub fn with_scheduler(mut self, scheduler: &FrameScheduler) -> Self {
+        self.segments = Some((scheduler.initial_runs(), scheduler.segments()));
+        // Skip the per-frame lock when every segment fits simultaneously.
+        self.software_limit = self
+            .software_limit
+            .filter(|&limit| limit < scheduler.segments());
+        self
+    }
+
+    /// The threads for the encoder of the next segment. Many segments keep every core busy
+    /// with one thread each. A short video, or the last segments of a long one, leave cores
+    /// idle that VP9 can use for its tiles. Threads do not change what it encodes.
+    fn encoder_threads(&self) -> i32 {
+        let Some((at_once, total)) = self.segments.filter(|_| self.tile_columns > 1) else {
+            return 1;
+        };
+        let left = total.saturating_sub(self.finished.lock().unwrap().len());
+        segment_threads(get_thread_count(), at_once.min(left), self.tile_columns)
+    }
+
+    /// Reserve one slot per software segment before generating its frames. All
+    /// generators must call [`Self::ensure_encoder`] before each frame and their
+    /// count must not exceed `limit`, so at least one admitted segment can drain.
+    /// Hardware encoders use their own session limit.
+    #[must_use]
+    pub fn with_software_encoder_limit(mut self, limit: usize) -> Self {
+        if !self.is_hardware_encoder {
+            self.software_limit = Some(limit.max(1));
+        }
+        self
     }
 
     /// Opens the encoders for the frames a backend negotiated, see [`Self::encoder_info`].
@@ -185,6 +251,25 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
     fn segment_path(&self, segment: usize) -> PathBuf {
         self.directory
             .join(format!("{segment:010}.{}", self.extension))
+    }
+
+    /// Check all scheduled paths before any worker can replace a source in
+    /// a reused segment directory. A private temporary directory starts empty.
+    pub fn check_video_sources(
+        &self,
+        scheduler: &FrameScheduler,
+        output: &Path,
+    ) -> super::FFramesRendererResult<()> {
+        if self.render_options.tmp_files_directory.is_some()
+            && let Some(media) = self.render_options.media
+        {
+            let segments = scheduler.segment_starts().map(|id| self.segment_path(id));
+            // Creating the directory can also make a previously dangling
+            // path like `chunks/../source.mov` resolve to the final output.
+            let paths = std::iter::once(output.to_owned()).chain(segments);
+            super::renderer::check_video_sources(paths, media)?;
+        }
+        Ok(())
     }
 
     /// Encodes a claimed frame.
@@ -224,9 +309,9 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
             .convert(rgba)
     }
 
-    /// Opens the hardware encoder of the segment of `claim` before its first frame is
-    /// produced. The threads that produce frames call it for every claim, before they
-    /// render the frame.
+    /// Admit this segment before generating a frame. Hardware encoders open here.
+    /// For software encoding a reservation covers queued frames through the end
+    /// of the segment's flush, even if its generator starts another segment.
     ///
     /// While the device has no session left (see [`Encoders`]) it blocks until another
     /// segment finished or `stopped` is set, so a segment without an encoder has no frames
@@ -238,7 +323,7 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
         claim: FrameClaim,
         stopped: &AtomicBool,
     ) -> RenderEncodingResult<()> {
-        if !self.is_hardware_encoder {
+        if !self.is_hardware_encoder && self.software_limit.is_none() {
             return Ok(());
         }
 
@@ -251,7 +336,7 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
                 }
                 match encoders.sessions.get(&id) {
                     Some(Session::Open) => return Ok(()),
-                    None if encoders.has_room() => break,
+                    None if encoders.has_room(self.software_limit) => break,
                     // no room, or another thread opens the encoder of this segment
                     _ => {}
                 }
@@ -261,6 +346,10 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
                     .wait_timeout(encoders, Duration::from_millis(20))
                     .unwrap()
                     .0;
+            }
+            if !self.is_hardware_encoder {
+                encoders.sessions.insert(id, Session::Open);
+                return Ok(());
             }
             encoders.sessions.insert(id, Session::Opening);
 
@@ -325,14 +414,17 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
 
     fn new_encoder(&self, id: usize) -> RenderEncodingResult<Encoder> {
         unsafe {
-            Encoder::new_with_input(
+            Encoder::open(
                 EncoderOutput::IntermediateChunk,
-                self.width,
-                self.height,
-                self.fps,
+                (
+                    self.width,
+                    self.height,
+                    super::stream::EncoderRate::Integer(self.fps),
+                ),
                 &self.segment_path(id),
                 self.render_options,
                 &self.input,
+                self.encoder_threads(),
                 self.logger,
             )
         }
@@ -371,19 +463,20 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
 
         if segment.end == Some(segment.next_frame) {
             let segment = guard.take().unwrap();
-            unsafe {
-                segment
-                    .encoder
-                    .flush_stream(&segment.encoder.video_stream)?;
-            }
+            let end = segment.next_frame;
+            let stream = &segment.encoder.video_stream;
+            // VideoToolbox can report success and return no packet for a frame.
+            // A segment only muxes video, so nb_frames counts the packets written
+            // after flushing the encoder. Read it before the encoder frees the stream.
+            let packets = unsafe {
+                segment.encoder.flush_stream(stream)?;
+                (*stream.st).nb_frames
+            };
             // dropping the encoder writes the trailer
             drop(segment);
 
             self.open.lock().unwrap().remove(&claim.segment);
-            self.finished
-                .lock()
-                .unwrap()
-                .push((claim.segment, self.segment_path(claim.segment)));
+            self.record_output(claim.segment..end, packets);
 
             let mut encoders = self.encoders.lock().unwrap();
             if encoders.sessions.remove(&claim.segment).is_some() {
@@ -393,6 +486,34 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
         }
 
         Ok(())
+    }
+
+    fn record_output(&self, frames: Range<usize>, packets: i64) {
+        let output = if self.input.pixel_format == AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX
+            && packets != frames.len() as i64
+        {
+            SegmentOutput::Incomplete {
+                end: frames.end,
+                packets,
+            }
+        } else {
+            SegmentOutput::Complete(self.segment_path(frames.start))
+        };
+        self.finished.lock().unwrap().insert(frames.start, output);
+    }
+
+    /// Once all workers have stopped, these segments can be rendered again.
+    /// Repeating the original claims replaces the entire segment and its status.
+    pub fn incomplete_segments(&self) -> Vec<Range<usize>> {
+        self.finished
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(&start, output)| match output {
+                SegmentOutput::Incomplete { end, .. } => Some(start..*end),
+                SegmentOutput::Complete(_) => None,
+            })
+            .collect()
     }
 
     fn encode(segment: &mut Segment, index: usize, frame: &VideoFrame) -> RenderEncodingResult<()> {
@@ -418,14 +539,81 @@ impl<'a, 'o, 'm> SegmentWriter<'a, 'o, 'm> {
 
     /// The finished segment files in timeline order, each with its first output frame.
     pub fn finish_segments(self) -> RenderEncodingResult<Vec<(usize, PathBuf)>> {
-        if !self.open.lock().unwrap().is_empty() {
+        // A software segment can hold a reservation before its first frame arrives.
+        if !self.open.into_inner().unwrap().is_empty()
+            || !self.encoders.into_inner().unwrap().sessions.is_empty()
+        {
             return Err(RenderEncodingError::Internal(
                 "some video segments did not receive all of their frames".to_owned(),
             ));
         }
 
-        let mut finished = self.finished.into_inner().unwrap();
-        finished.sort_by_key(|(segment, _)| *segment);
-        Ok(finished)
+        self.finished
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .map(|(start, output)| match output {
+                SegmentOutput::Complete(path) => Ok((start, path)),
+                SegmentOutput::Incomplete { end, packets } => {
+                    Err(RenderEncodingError::CantEncodeFrame {
+                        error: format!(
+                            "VideoToolbox wrote {packets} packets for frames {start}..{end}"
+                        ),
+                        pts: Some(start as i64),
+                    })
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FFramesLoggerVariant;
+    use crate::renderer::fframes_logger::make_logger;
+
+    #[test]
+    fn vp9_segments_share_the_threads_of_the_machine() {
+        assert_eq!(
+            [426, 640, 1280, 1920, 3840].map(vp9_tile_columns),
+            [1, 2, 4, 4, 8]
+        );
+        assert_eq!(segment_threads(16, 16, 4), 1);
+        assert_eq!(segment_threads(16, 5, 4), 3);
+        assert_eq!(segment_threads(16, 1, 4), 4);
+    }
+
+    #[test]
+    fn short_hardware_segments_must_be_replaced_before_joining() {
+        let options = RenderOptions::default();
+        let logger = make_logger(FFramesLoggerVariant::Silent);
+        let make_writer = || {
+            let mut writer = SegmentWriter::new(
+                Path::new("segments"),
+                "mp4",
+                (1920, 1080, 60),
+                &options,
+                &logger,
+            );
+            writer.input.pixel_format = AVPixelFormat::AV_PIX_FMT_VIDEOTOOLBOX;
+            writer.record_output(48..72, 24);
+            writer.record_output(0..24, 24);
+            writer.record_output(24..48, 23);
+            writer
+        };
+        let writer = make_writer();
+        assert!(matches!(
+            writer.finish(),
+            Err(RenderEncodingError::CantEncodeFrame { pts: Some(24), .. })
+        ));
+
+        let writer = make_writer();
+        let retry = writer.incomplete_segments();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0], 24..48);
+        writer.record_output(retry[0].clone(), 24);
+        let expected = [0, 24, 48].map(|start| writer.segment_path(start));
+        assert_eq!(writer.finish().unwrap(), expected);
     }
 }

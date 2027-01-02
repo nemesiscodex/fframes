@@ -9,6 +9,9 @@ syncpack:
 
 build:
   cargo build
+  just build-editor
+
+build-editor:
   cd fframes-editor && pnpm build
 
 init-repo:
@@ -28,9 +31,16 @@ watch-example-build example:
   cargo watch -i pkg -s "wasm-pack build  --target web --dev"
 
 start-example example:
-  cd examples/{{example}}/editor && pnpm dev
+  cd examples/{{quote(example)}}/editor && pnpm dev
 
-run example:
+# Preview a release build without running the Rust and editor file watchers.
+preview-web example="hello-world":
+  pnpm --dir fframes-editor build:prod
+  cd examples/{{quote(example)}}/editor/editor-bridge && wasm-pack build --target web --release --no-opt
+  cd examples/{{quote(example)}}/editor && pnpm dev --open
+
+# Each example imports the built SDK. Finish that build before Vite can serve an older checkout.
+run example: build-editor
   #!/bin/bash
   set -eou pipefail
   trap 'echo "Killing background jobs..."; kill $(jobs -p) 2>/dev/null; exit 1' EXIT INT TERM
@@ -89,8 +99,11 @@ check-wasm example:
   cd examples/{{example}}/editor/editor-bridge && cargo check --lib --target wasm32-unknown-unknown
 
 check-examples:
-  just check-wasm hello-world && just check-wasm podcast && just check-wasm tiktok && just check-wasm beta && just check-wasm low-poly-art && just check-wasm teej-podcast && just check-wasm shaders && just check-wasm neon-triangle
-  just check-wasm ripple
+  for bridge in examples/*/editor/editor-bridge/Cargo.toml; do cargo check --lib --target wasm32-unknown-unknown --manifest-path "$bridge" || exit 1; done
+
+e2e-web:
+  pnpm --dir fframes-editor build:prod
+  pnpm --dir fframes-editor test:projects
 
 install-ffmpeg version: 
   git clone https://git.ffmpeg.org/ffmpeg.git ffmpeg
@@ -107,6 +120,19 @@ test *ARGS:
 # Key frames of every example on one renderer against e2e/snapshots; --update accepts changes
 e2e renderer *ARGS:
   node scripts/e2e.mjs {{renderer}} {{ARGS}}
+
+# A generated Skia project can render a still without opening a GPU.
+e2e-scaffold:
+  #!/usr/bin/env bash
+  set -eu
+  work=$(mktemp -d /tmp/fframes-scaffold.XXXXXXXX)
+  trap 'rm -rf "$work"' EXIT
+  export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$PWD/target}"
+  cargo run --locked -p cargo-fframes -- new demo --yes --dir "$work/demo" --fframes-path "$PWD"
+  cp Cargo.lock "$work/demo/"
+  cd "$work/demo"
+  cargo run -- --renderer skia-cpu frame 1s
+  test -s frames/*.png
 
 # Render a markdown file in the terminal (defaults to the agent guidelines)
 md file="AGENTS.md":

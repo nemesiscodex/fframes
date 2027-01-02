@@ -16,11 +16,12 @@ use fframes_skia_renderer::skia_safe::{
 use crate::icons::{self, Icon};
 use crate::motion::{Easing, Sample};
 
+mod shortcuts;
+pub(crate) use shortcuts::ShortcutPage;
+
 /// What a click on the bar does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
-    PreviousFrame,
-    NextFrame,
     Back,
     PlayPause,
     Forward,
@@ -45,6 +46,7 @@ pub(crate) struct ControlsState {
     pub fps: usize,
     pub fullscreen: bool,
     pub pointer: Option<Point>,
+    pub shortcuts: Option<ShortcutPage>,
     pub shown_fps: Option<f64>,
     pub cpu: bool,
     /// Where every motion of the chrome is right now: the view, the dock, playback,
@@ -119,7 +121,6 @@ pub(crate) struct Controls {
 }
 
 struct IconPaths {
-    step: Path,
     back: Path,
     forward: Path,
     looping: Path,
@@ -261,7 +262,6 @@ impl Controls {
             medium: typeface(font_style::Weight::MEDIUM),
             frame_mark,
             icons: IconPaths {
-                step: icon(icons::STEP),
                 back: icon(icons::BACK),
                 forward: icon(icons::FORWARD),
                 looping: icon(icons::LOOP),
@@ -402,7 +402,6 @@ impl Controls {
                     scale,
                 );
             }
-            Control::PreviousFrame | Control::NextFrame => &self.icons.step,
             Control::Back => &self.icons.back,
             Control::Forward => &self.icons.forward,
             Control::Loop => &self.icons.looping,
@@ -458,10 +457,6 @@ impl Controls {
             mix(mix(TEXT_SECONDARY, TEXT, hover), BRAND_HOVER, on),
             reveal,
         ));
-        if control == Control::PreviousFrame {
-            canvas.translate((2. * rect.center_x(), 0.));
-            canvas.scale((-1., 1.));
-        }
         if matches!(control, Control::Back | Control::Forward) {
             draw_icon(canvas, icon, rect, scale * 1.2, &paint);
             let font = self.font(true, scale * 0.7);
@@ -711,6 +706,7 @@ mod tests {
             fps: 30,
             fullscreen: false,
             pointer: None,
+            shortcuts: None,
             shown_fps: None,
             cpu: false,
             motion: Motion::new(

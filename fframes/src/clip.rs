@@ -5,7 +5,7 @@ use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
 use crate::media::ImageData;
-use crate::video_data::FFramesSyncedVideoFrame;
+use crate::video_data::{FFramesSyncedVideoFrame, SourceKey};
 use crate::{
     Duration, FFramesContext, Frame, FrameConvertOptions, PlaybackSpeed, ResizeVideoFrame,
 };
@@ -73,8 +73,8 @@ use crate::{
 /// ```
 ///
 /// Each clip decodes with its own decoder, so a clip and a picture in picture of the
-/// same file do not slow each other down. A reversed clip seeks back on every frame:
-/// with long keyframe intervals (phone footage) it is slow to render.
+/// same file do not slow each other down. Software exports reuse recently decoded frames
+/// when playing backwards. Long keyframe intervals can still make reverse playback slower.
 #[derive(Debug, Clone)]
 pub struct Clip<'a> {
     /// The video file, a name of the media folder.
@@ -180,7 +180,8 @@ impl<'a> Clip<'a> {
     /// The number of frames the clip plays at `fps`, the same as [`Clip::duration`].
     /// `usize::MAX` for a clip to the end of the file.
     pub fn frames(&self, fps: usize) -> usize {
-        crate::time_base::seconds_to_frames(self.seconds(), fps)
+        // `f32` like the duration, so the clip and its scene end on the same frame.
+        crate::seconds_to_frames(&(self.seconds() as f32), fps)
     }
 
     /// The second of the file shown on frame `index` of the clip (0 is the first frame of
@@ -219,7 +220,14 @@ impl<'a> Clip<'a> {
             self.video,
             seconds,
             loop_start,
-            self.decoder_key(),
+            if self.reverse && self.source.end.is_finite() {
+                SourceKey::Reverse {
+                    key: self.decoder_key(),
+                    frame: frame.global_index,
+                }
+            } else {
+                SourceKey::Forward(self.decoder_key())
+            },
             self.editor_fallback_image,
         )
     }

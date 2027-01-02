@@ -63,6 +63,22 @@ impl Video for TwoScenes {
 
 #[cfg(feature = "cli")]
 #[test]
+fn a_reported_diagnostic_has_one_message_in_json() {
+    let message = "boom".to_owned();
+    for (diagnostic, expected) in [
+        (Diagnostic::Panic { message }, "boom"),
+        (Diagnostic::EmptyFrame, "frame is empty"),
+    ] {
+        let json = serde_json::to_string(&crate::ReportedDiagnostic::from(diagnostic)).unwrap();
+        // Parsing alone would silently keep the last of two keys.
+        assert_eq!(json.matches("\"message\":").count(), 1, "{json}");
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed["message"], expected);
+    }
+}
+
+#[cfg(feature = "cli")]
+#[test]
 fn frame_command_keeps_outputs_for_colliding_time_specs() {
     use crate::cli::{self, Cli, NoArgs};
     use clap::Parser;
@@ -91,6 +107,42 @@ fn frame_command_keeps_outputs_for_colliding_time_specs() {
         );
     }
     std::fs::remove_dir_all(output).unwrap();
+}
+
+#[cfg(feature = "cli")]
+#[test]
+fn waveform_labels_use_the_project_font_when_the_default_name_contains_quotes() {
+    use crate::cli::{self, Cli, NoArgs};
+    use clap::Parser;
+
+    let media = crate::DynamicMediaProvider::default().with_font(crate::RawFontData {
+        file_name: "DMSans-Medium.ttf".into(),
+        data: std::sync::Arc::new(include_bytes!(
+            "../../../../cargo-fframes/templates/DMSans-Medium.ttf"
+        )),
+    });
+    let options = RenderOptions {
+        media: Some(&media),
+        default_font: "D'Nealian & \"Quoted\"",
+        ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!("waveform-{}.png", uuid::Uuid::new_v4()));
+    let args = Cli::<NoArgs>::try_parse_from([
+        "video",
+        "audio",
+        "analyze",
+        "--waveform",
+        path.to_str().unwrap(),
+    ])
+    .unwrap();
+    let status = cli::new(&TwoScenes, options).args(args).run();
+    assert_eq!(status, std::process::ExitCode::SUCCESS);
+    let image = image::open(&path).unwrap().into_rgb8();
+    std::fs::remove_file(path).unwrap();
+
+    // Only scene names are drawn above the waveform.
+    let background = image.get_pixel(0, 0);
+    assert!(image.rows().take(28).flatten().any(|p| p != background));
 }
 
 #[test]
@@ -182,6 +234,41 @@ impl Video for Labelled {
     }
 }
 
+#[cfg(all(feature = "cpu_renderer", any(feature = "h264", feature = "h265")))]
+#[test]
+fn lower_bitrate_produces_a_smaller_export() {
+    for encoder in [
+        #[cfg(feature = "h264")]
+        "libx264",
+        #[cfg(feature = "h265")]
+        "libx265",
+    ] {
+        let path = std::env::temp_dir().join(format!("fframes-rate-{}.mp4", uuid::Uuid::new_v4()));
+        let size = |bitrate| {
+            crate::render(
+                &path,
+                &Labelled,
+                crate::cpu::CpuRenderingBackend::default(),
+                &RenderOptions {
+                    video_encoder_options: crate::EncoderOptions {
+                        preferred_encoder: Some(encoder),
+                        bitrate: Some(bitrate),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            std::fs::metadata(&path).unwrap().len()
+        };
+
+        let low = size(5_000);
+        let high = size(500_000);
+        std::fs::remove_file(path).unwrap();
+        assert!(low < high, "{encoder}: {low} versus {high}");
+    }
+}
+
 #[test]
 fn elements_with_ids_are_listed_and_labelled() {
     use crate::renderer::element_labels::{draw_labels, labelled_elements};
@@ -213,6 +300,87 @@ fn elements_with_ids_are_listed_and_labelled() {
     assert_ne!(labelled.pixels, frame.pixels);
 }
 
+#[cfg(feature = "cli")]
+#[test]
+fn frame_ids_follow_a_zoomed_and_cropped_view_box() {
+    use crate::cli::{self, Cli, NoArgs};
+    use crate::renderer::element_labels::labelled_elements_in;
+    use clap::Parser;
+
+    struct OffsetView;
+
+    impl Video for OffsetView {
+        const FPS: usize = 10;
+        const WIDTH: usize = 320;
+        const HEIGHT: usize = 180;
+
+        fn duration(&self) -> crate::Duration<'_> {
+            crate::Duration::Frames(1)
+        }
+
+        fn audio(&self) -> AudioMap<'_> {
+            AudioMap::none()
+        }
+
+        fn render_frame<'a>(&'a self, _: Frame, ctx: &FFramesContext<'a, '_>) -> Svgr<'a> {
+            let size = &ctx.current_video_size;
+            crate::svgr!(
+                <svg xmlns="http://www.w3.org/2000/svg" width={size.width} height={size.height}
+                     viewBox="10 20 360 360">
+                    <g transform="matrix(0 1 -1 0 358 220)">
+                        <rect id="target" width="32" height="48" fill="#0000ff" />
+                    </g>
+                    <rect id="other" x="215" y="95" width="8" height="8" fill="red" />
+                </svg>
+            )
+        }
+    }
+
+    let mut preview = Previewer::new(&OffsetView, &RenderOptions::default()).unwrap();
+    preview.set_scale(2.);
+    let tree = preview.svg_tree(0).unwrap();
+    let size = crate::usvgr::Size::from_wh(320., 180.).unwrap();
+    let elements = labelled_elements_in(&tree, size);
+    let target = &elements[0];
+    assert_eq!(target.id, "target");
+    assert_eq!(
+        (target.x, target.y, target.width, target.height),
+        (220., 100., 24., 16.)
+    );
+
+    // Without the root mapping the crop selects "other" instead of "target".
+    let output = std::env::temp_dir().join(format!("fframes-ids-{}", uuid::Uuid::new_v4()));
+    let args = Cli::<NoArgs>::try_parse_from([
+        "video",
+        "frame",
+        "0",
+        "--zoom",
+        "2",
+        "--crop",
+        "208,88,48,40",
+        "--ids",
+        "--json",
+        "-o",
+        output.to_str().unwrap(),
+    ])
+    .unwrap();
+    let status = cli::new(&OffsetView, RenderOptions::default())
+        .args(args)
+        .run();
+    assert_eq!(status, std::process::ExitCode::SUCCESS);
+    let png = image::open(output.join("0.png")).unwrap().into_rgba8();
+    std::fs::remove_dir_all(output).unwrap();
+    assert_eq!(png.dimensions(), (96, 80));
+    assert_eq!(png.get_pixel(48, 48).0, [0, 0, 255, 255]);
+    // The magenta outline straddles both edges below the text label.
+    for edge in [24, 72] {
+        assert!((edge - 1..=edge).any(|x| {
+            let [r, g, b, _] = png.get_pixel(x, 48).0;
+            r > 65 && g < 120 && b > 90
+        }));
+    }
+}
+
 #[test]
 fn frames_crop_to_a_clamped_rectangle() {
     let video = Labelled;
@@ -241,17 +409,19 @@ fn frame_command_clips_scaled_crops_at_each_edge() {
     use clap::Parser;
 
     let output = std::env::temp_dir().join(format!("fframes-crop-{}", uuid::Uuid::new_v4()));
-    for (crop, expected) in [
-        ("35,14,10,8", (10, 12)),
-        ("-5,-2,10,8", (10, 12)),
-        ("-15,-10,5,4", (1, 1)),
+    for (crop, zoom, expected) in [
+        ("35,14,10,8", "2", (10, 12)),
+        ("-5,-2,10,8", "2", (10, 12)),
+        ("-15,-10,5,4", "2", (1, 1)),
+        // A 40 x 20 video at quarter size rounds to 10 x 6 for encoding.
+        ("0,0,40,20", "0.25", (10, 6)),
     ] {
         let args = Cli::<NoArgs>::try_parse_from([
             "video",
             "frame",
             "0",
             "--zoom",
-            "2",
+            zoom,
             &format!("--crop={crop}"),
             "-o",
             output.to_str().unwrap(),
@@ -310,4 +480,33 @@ fn audio_device_rate_is_only_requested_for_playable_tracks() {
         voiced.timeline.audio_map.unwrap().tracks()[0].range.end.0,
         48000
     );
+}
+
+#[cfg(all(feature = "cpu_renderer", target_os = "linux"))]
+#[test]
+fn non_utf8_paths_do_not_replace_another_file() {
+    use std::{ffi::OsStr, fs, os::unix::ffi::OsStrExt};
+
+    let root = std::env::temp_dir().join(format!("fframes-output-{}", uuid::Uuid::new_v4()));
+    let segments = root.join(OsStr::from_bytes(b"segments-\xff"));
+    fs::create_dir_all(&segments).unwrap();
+    let output = root.join(OsStr::from_bytes(b"clip-\x80.mkv"));
+    let other = root.join("clip-\u{fffd}.mkv");
+    fs::write(&other, b"existing output").unwrap();
+
+    let options = RenderOptions {
+        tmp_files_directory: Some(&segments),
+        frame_range: Some(0..4),
+        video_encoder_options: crate::EncoderOptions {
+            preferred_encoder: Some("ffv1"),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let backend = crate::cpu::CpuRenderingBackend::default();
+    crate::render(&output, &TwoScenes, backend, &options).unwrap();
+
+    assert_eq!(fs::read(other).unwrap(), b"existing output");
+    assert!(output.exists());
+    fs::remove_dir_all(root).unwrap();
 }

@@ -5,7 +5,7 @@ edition = "2024"
 build = "../../cargo-fframes/templates/build.rs"
 
 [dependencies]
-fframes.workspace = true
+fframes = { workspace = true, features = ["params"] }
 
 clap = { version = "4.3.4", features = ["derive"] }
 
@@ -39,6 +39,10 @@ doctest = false
 [[bin]]
 name = "hello_world_example_bin"
 path = "src/main.rs"
+required-features = ["renderer"]
+
+[[example]]
+name = "text_motion"
 required-features = ["renderer"]
 
 [lints]

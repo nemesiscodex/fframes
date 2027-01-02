@@ -89,11 +89,37 @@ impl AnimationRuntime {
         }
     }
 
-    pub(crate) fn sample<T: Animatable>(&self, from: T, to: T, start: f32, second: f32) -> T {
-        if second < start {
-            return from;
+    /// The exclusive end of this easing when it starts at `start`, for a sample at `second`.
+    pub(crate) fn end_near(&self, start: f32, second: f32) -> f32 {
+        let end = end_after(start, self.get_duration());
+        // Recovering the authored seconds is slow. It moves the end by less than this, so it
+        // only matters for the frame at the end.
+        let noise = 4.0 * f32::EPSILON * end.abs().max(start.abs());
+        if (second - end).abs() < noise {
+            duration_end(start, self.get_duration())
+        } else {
+            end
         }
-        let progress = if second < end_after(start, self.get_duration()) {
+    }
+
+    pub(crate) fn sample<T: Animatable>(
+        &self,
+        from: T,
+        to: T,
+        start: f32,
+        end: f32,
+        second: f32,
+    ) -> T {
+        if second < start {
+            // The delay shows the tween at progress zero: a rotation can take its
+            // pivot from `to`. A cut shows `from` until it happens.
+            return if self.get_duration() > 0.0 {
+                from.apply_progress(&to, 0.0)
+            } else {
+                from
+            };
+        }
+        let progress = if second < end {
             self.solve(&(second - start))
         } else {
             1.0
@@ -151,6 +177,12 @@ pub struct KeyFrame<'a, T: Animatable> {
 /// Integers round to nearest, with ties toward the higher index and saturation
 /// at the type limits. Use floating-point positions for subpixel motion.
 pub trait Animatable: Copy {
+    /// Optionally interpolate an exact frame fraction on a linear timeline.
+    /// Return `None` to use the usual floating-point progress instead.
+    fn apply_linear_frame(&self, _to: &Self, _elapsed: u32, _duration: u32) -> Option<Self> {
+        None
+    }
+
     /// Time after which every sample has the interpolated endpoint value.
     /// Override only when the output precision permits an earlier guarantee.
     fn spring_duration(&self, _to: &Self, spring: &spring::SpringRuntime) -> f32 {
@@ -163,6 +195,17 @@ pub trait Animatable: Copy {
 }
 
 impl Animatable for i64 {
+    fn apply_linear_frame(&self, to: &Self, elapsed: u32, duration: u32) -> Option<Self> {
+        if duration == 0 || elapsed > duration {
+            return None;
+        }
+        // The weighted sum fits in 96 bits. Round ties toward the higher
+        // coordinate, including for negative positions and descending moves.
+        let sum = i128::from(*self) * i128::from(duration - elapsed)
+            + i128::from(*to) * i128::from(elapsed);
+        Some((sum + i128::from(duration / 2)).div_euclid(i128::from(duration)) as i64)
+    }
+
     fn spring_duration(&self, to: &Self, spring: &spring::SpringRuntime) -> f32 {
         spring.integer_duration(self.abs_diff(*to))
     }
@@ -187,6 +230,12 @@ impl Animatable for i64 {
 }
 
 impl Animatable for i32 {
+    fn apply_linear_frame(&self, to: &Self, elapsed: u32, duration: u32) -> Option<Self> {
+        i64::from(*self)
+            .apply_linear_frame(&i64::from(*to), elapsed, duration)
+            .map(|value| value as i32)
+    }
+
     fn spring_duration(&self, to: &Self, spring: &spring::SpringRuntime) -> f32 {
         spring.integer_duration(u64::from(self.abs_diff(*to)))
     }
@@ -257,6 +306,44 @@ pub(crate) struct Tween<T: Animatable + Copy> {
     pub(crate) animation_runtime: AnimationRuntime,
 }
 
+impl<T: Animatable> Tween<T> {
+    pub(crate) fn linear_frame(&self, index: usize, fps: usize) -> Option<T> {
+        if !matches!(self.animation_runtime, AnimationRuntime::Linear(_))
+            || fps == 0
+            || fps > 1 << 24
+        {
+            return None;
+        }
+        // Only accept times that round-trip through the frame clock. Beyond
+        // this range adjacent frames can have the same f32 timestamp.
+        let frame_at = |second: f32| {
+            let tick = (f64::from(second) * fps as f64).round() as i32;
+            (tick.unsigned_abs() < 1 << 23 && tick as f32 / fps as f32 == second).then_some(tick)
+        };
+        let start = frame_at(self.seconds_range.start)?;
+        let end = frame_at(self.seconds_range.end)?;
+        let elapsed = i32::try_from(index).ok()?.checked_sub(start)?;
+        self.from.apply_linear_frame(
+            &self.to,
+            u32::try_from(elapsed).ok()?,
+            u32::try_from(end - start).ok()?,
+        )
+    }
+
+    pub(crate) fn sample(&self, second: f32) -> T {
+        let Range { start, end } = self.seconds_range;
+        let duration = self.animation_runtime.get_duration();
+        // Only a spring that settles inside its keyframe ends before it.
+        let end = if duration < end - start {
+            end_after(start, duration)
+        } else {
+            end
+        };
+        self.animation_runtime
+            .sample(self.from, self.to, start, end, second)
+    }
+}
+
 #[derive(Debug)]
 pub struct KeyFramesAnimation<T: Animatable + Copy + Default> {
     /// Time from zero to the latest end, including initial delays and holds.
@@ -292,7 +379,13 @@ impl<T: Animatable + Copy + Default> KeyFramesAnimation<T> {
         });
         let mut keyframes = Vec::with_capacity(tweens.len());
         let mut total_duration = tweens[0].start.min(0.0);
-        let mut final_value = tweens[0].from;
+        // The value of an initial delay, see `AnimationRuntime::sample`.
+        let first = &tweens[0];
+        let mut final_value = if first.end.is_some_and(|end| end <= first.start) {
+            first.from
+        } else {
+            first.from.apply_progress(&first.to, 0.0)
+        };
 
         for (i, tween) in tweens.iter().enumerate() {
             // Only a gap in the union of all previous ranges needs a hold.
@@ -373,6 +466,25 @@ impl<T: Animatable + Copy + Default> KeyFramesAnimation<T> {
     }
 }
 
+/// A lower bound for the denominators of the fractions from `lower` to `upper`, found with the
+/// continued fraction both ends share. Above 1000 the value only says so.
+fn smallest_denominator(lower: f64, upper: f64) -> u32 {
+    // The margin covers the rounding of the reciprocals. A wider range never has a larger
+    // smallest denominator.
+    let (mut lower, mut upper) = (lower * (1. - 1e-12), upper * (1. + 1e-12));
+    let (mut previous, mut denominator) = (1., 0.);
+    while denominator <= 1000. {
+        let term = lower.ceil();
+        if term <= upper {
+            return (term * denominator + previous).max(1.) as u32;
+        }
+        let term = lower.floor();
+        (previous, denominator) = (denominator, term * denominator + previous);
+        (lower, upper) = (1. / (upper - term), 1. / (lower - term));
+    }
+    u32::MAX
+}
+
 fn source_period(duration: f32) -> Option<Ratio<u32>> {
     // Fractions that round to duration lie between the two midpoints.
     // Round the quotient once to settle ties at the ends of the interval.
@@ -392,7 +504,11 @@ fn source_period(duration: f32) -> Option<Ratio<u32>> {
     // Prefer video rates, then milliseconds, then faster video rates.
     // Equivalent periods (1/24 = 5/120) agree. Distinct matches are
     // ambiguous, so keep the binary duration.
-    for rates in [1..=120, 1000..=1000, 121..=999] {
+    let min_rate = smallest_denominator(lower, upper);
+    if min_rate > 1000 {
+        return None;
+    }
+    for rates in [min_rate..=120, 1000..=1000, min_rate.max(121)..=999] {
         let mut periods = rates.flat_map(periods_at);
         if let Some(first) = periods.next() {
             return periods.all(|other| other == first).then_some(first);
@@ -401,12 +517,12 @@ fn source_period(duration: f32) -> Option<Ratio<u32>> {
     None
 }
 
-fn authored_seconds(value: f32) -> f64 {
-    let Some(period) = source_period(value) else {
+pub(crate) fn authored_seconds(value: f32) -> f64 {
+    let Some(period) = source_period(value.abs()) else {
         return f64::from(value);
     };
     let (ticks, rate) = period.into_raw();
-    f64::from(ticks) / f64::from(rate)
+    (f64::from(ticks) / f64::from(rate)).copysign(f64::from(value))
 }
 
 /// Resolve both timeline inputs before rounding the exclusive end. An explicit
@@ -421,34 +537,42 @@ pub fn duration_end(start: f32, duration: f32) -> f32 {
     }
 }
 
+/// Build a timeline. Each keyframe can specify an exclusive end with `=> end`,
+/// a length with `, duration seconds`, or neither. An omitted end uses the next
+/// start or, for a final spring, its natural settling time.
 #[macro_export]
 macro_rules! timeline {
-    ($(at $start:expr $(=> $end:expr)?, animate $from:expr => $to:expr, $easing:expr),+ $(,)?) => {
-        fframes::animation::KeyFramesAnimation::new(vec![
+    ($(
+        at $start:expr $(=> $end:expr)? $(, duration $duration:expr)?,
+        animate $from:expr => $to:expr, $easing:expr
+    ),+ $(,)?) => {
+        $crate::animation::KeyFramesAnimation::new(vec![
             $(
-                fframes::animation::KeyFrame {
-                    start: $start,
-                    end: $crate::option_literal!($($end)?),
-                    from: $from,
-                    to: $to,
-                    easing: &$easing,
-                },
-            )+
+                // Keep temporary easing values alive through the call to new.
+                match (
+                    $crate::timeline!(@timing $start $(=> $end)? $(, duration $duration)?),
+                    $from, $to, &$easing,
+                ) {
+                    (__fframes_time, __fframes_from, __fframes_to, __fframes_easing) => $crate::animation::KeyFrame {
+                        start: __fframes_time.0,
+                        end: __fframes_time.1,
+                        from: __fframes_from,
+                        to: __fframes_to,
+                        easing: __fframes_easing,
+                    },
+                }
+            ),+
         ])
     };
-
-    ($(at $start:expr $(, duration $duration:expr)?, animate $from:expr => $to:expr, $easing:expr),+ $(,)?) => {
-        fframes::animation::KeyFramesAnimation::new(vec![
-            $(
-                fframes::animation::KeyFrame {
-                    start: $start,
-                    end: $crate::option_duration!($start, $($duration)?),
-                    from: $from,
-                    to: $to,
-                    easing: &$easing,
-                },
-            )+
-        ])
+    (@timing $start:expr, duration $duration:expr) => {{
+        let __fframes_start = $start;
+        (__fframes_start, $crate::option_duration!(__fframes_start, $duration))
+    }};
+    (@timing $start:expr $(=> $end:expr)?) => {
+        ($start, $crate::option_literal!($($end)?))
+    };
+    (@timing $start:expr => $end:expr, duration $duration:expr) => {
+        compile_error!("choose either an end time or a duration for each keyframe")
     };
 }
 
@@ -503,6 +627,30 @@ mod tests {
                 let duration = f32::from_bits(bits);
                 assert_eq!(source_period(duration), expected, "duration={duration}");
             }
+        }
+    }
+
+    #[test]
+    fn skipped_rates_have_no_period() {
+        let mut durations = vec![f32::MIN_POSITIVE, 1e-3, 1.0, 20_000.5, 1e9, f32::MAX];
+        let authored = (1..2000).map(|i| i as f32 * 0.05);
+        // Sums like `index * 0.05 + 0.1` miss the decimal value by a few representable floats.
+        durations.extend(authored.flat_map(|d| [d, d.next_up(), d + 0.1, d.sqrt()]));
+        for duration in durations {
+            let seconds = f64::from(duration);
+            let lower = seconds.midpoint(f64::from(duration.next_down()));
+            let upper = seconds.midpoint(f64::from(duration.next_up()));
+            for rate in 1..smallest_denominator(lower, upper).min(1001) {
+                let ticks = (seconds * f64::from(rate)).round();
+                assert_ne!(
+                    (ticks / f64::from(rate)) as f32,
+                    duration,
+                    "{duration} is {ticks}/{rate}"
+                );
+            }
+        }
+        for invalid in [f32::NAN, f32::INFINITY, 0.0, -1.0] {
+            assert_eq!(source_period(invalid), None);
         }
     }
 

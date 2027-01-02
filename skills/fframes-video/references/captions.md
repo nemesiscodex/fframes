@@ -80,15 +80,18 @@ let captions = Captions::from_media("speech.json", CaptionRect::new(120.0, 760.0
 
 `Captions::new(track, rect)` takes an owned `CaptionTrack` (not the `Result` of
 `CaptionTrack::new` or `parse`) instead of a media name.
-The rectangle is in composition pixels. Each phrase is wrapped to its width, lines are
+The rectangle is in composition pixels. Each phrase is wrapped to its width at spaces, and
+with the fframes feature `thai` also between Thai words (join words that belong together
+with `U+2060`). Lines are
 centred, and the block is anchored to the bottom edge of the rectangle; simultaneous cues
 are stacked in order. Nothing moves when the active word changes.
 
 In `render_frame` insert `{self.captions.render(&mut frame, ctx)}`. `render` resolves the
 track from the media provider, lays it out on first use (and again if the provider gets a
-new track under that name), and returns the SVG for the frame. Missing font, a word wider
-than the rectangle, or more lines than fit are reported as `inspect` errors and the captions
-are left out of that frame; `try_render` returns them as `CaptionError` instead.
+new track under that name), and returns the SVG for the frame. A missing font prevents
+the whole track from rendering. If a cue is too wide or tall, `render` skips it and reports
+its text, time and required space only while it is active. If the remaining cues cannot
+fit together, none are drawn. Use `try_render` or `words_at` to return the error directly.
 
 Modes:
 
@@ -96,8 +99,8 @@ Modes:
   (`upcoming_fill`, `active_fill`, `spoken_fill`).
 - `Karaoke`: like Highlight, the active word fills left to right with its progress.
 - `Reveal`: words appear as they are spoken and stay; upcoming words are hidden.
-- `Word`: only the active word, centred horizontally on the bottom edge of the rectangle
-  like the other modes; nothing during gaps.
+- `Word`: only the active word, centred horizontally on the bottom edge of the rectangle.
+  Gaps take up no space. An oversized timed word is skipped only during its own interval.
 
 A VTT phrase has no word timing: every mode shows the whole phrase in `spoken_fill`.
 
